@@ -1,2703 +1,908 @@
-// Core runtime engine for the Orca Telegram Bridge plugin.
-// Manages per-bot Telegram long-polling, multi-bot group chat orchestration,
-// bidirectional Orca <-> Telegram sync, access control, and status reporting.
-
-import * as crypto from 'node:crypto'
-import * as os from 'node:os'
-import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type {
-  AccessControlConfig,
-  BotBinding,
-  BotRuntimeStatus,
-  BridgeActivityItem,
-  BridgeSettings,
-  BridgeSnapshot,
-  ChatTargetMode,
-  GroupConfig,
-  GroupMode,
-  GroupTranscriptEntry,
-  OrcaBotInfo,
-  OrcaChatInfo,
-  PluginLanguage,
-  ResolvedLocale,
-  SyncWatermark
-} from './types'
-import { DEFAULT_BRIDGE_SETTINGS } from './types'
-import { getWorkerStrings, resolveLocale } from './i18n'
-import type {
-  TelegramApiAdapter,
-  TelegramCallbackQuery,
-  TelegramInlineKeyboardButton,
-  TelegramInlineKeyboardMarkup,
-  TelegramMessage,
-  TelegramUpdate
-} from './telegram-api'
-import { HttpTelegramClient } from './telegram-api'
-import type { OrcaCliAdapter } from './orca-cli'
-import { ExecOrcaCliAdapter } from './orca-cli'
-import {
-  buildDmPrompt,
-  buildGroupPrompt,
-  extractOutgoingFileMarkers,
-  formatSenderName,
-  resolveBotHandoffTargets,
-  resolveGroupHumanTargets,
-  SeenMessageDeduplicator
-} from './group-router'
-import { computeUnsyncedOrcaMessages, EchoSuppressor, hashEntry } from './sync-watcher'
+import { Outbox } from './file-outbox'
+import { BindingStore, randomTicket } from './private-state'
+import { CHAT_WINDOW_LIMIT, CHAT_WINDOW_WARNING, fingerprints, hasPrefix, MIN_TURN_ENTRIES, type Page } from './private-session'
+import { syncDiff } from './sync-watcher'
+import { acceptUpdate, outText, ownerId, tokenBotId, updateId, type AcceptedUpdate } from './telegram-input'
+import { delay, type TelegramApi, type UpdatePage } from './telegram-api'
+import { BridgeError, DEFAULT_LANGUAGE, codeOf, fail, languageOf, record, type Agent, type BindingCard, type BindingSecret,
+  type BotSelection, type Code, type Guard, type Language, type Preview, type RunState, type Snapshot } from './types'
+import type { OrcaAdapter, Session } from './orca-cli'
+import type { DesktopAuthority } from './cli-transport'
 
-const STORAGE_KEYS = {
-  bindings: 'tg_bindings_v1',
-  groups: 'tg_groups_v1',
-  access: 'tg_access_v1',
-  transcripts: 'tg_transcripts_v1',
-  watermarks: 'tg_watermarks_v1',
-  dedicatedChats: 'tg_dedicated_chats_v1',
-  activity: 'tg_activity_v1',
-  orcaBotsCache: 'tg_orca_bots_cache_v1'
-} as const
+type Caller = { panel: string; signal: AbortSignal }
+type Generation = { authority: DesktopAuthority; cancel: AbortController }
+type Operation = { signal: AbortSignal; guard: Guard }
+type Flag = 'sync' | 'mirror' | 'upload'
+type Job = () => Promise<void>
+type Clock = { wall: number; monotonic: number }
+type SyncWaiter = { resolve: () => void; reject: (error: unknown) => void }
+type SyncPass = {
+  session: Session; mode: AbortController; cancel: AbortController; waiters: Set<SyncWaiter>
+  automatic: boolean; sampled: boolean; catchUp: boolean
+}
+type Run = {
+  binding: BindingSecret; gen: Generation; cancel: AbortController; state: RunState; revision: string
+  sync: boolean; mirror: boolean; upload: boolean; syncCancel: AbortController; fileCancel: AbortController
+  outbox: Outbox; fileTickets: Map<string, string>; session?: Session; baseline: string[] | null
+  chatWindow: Snapshot['bindings'][number]['chatWindow']
+  offset?: number; messageHigh: number; timeHigh: number; floor: number; lastPoll: Clock; nonces: Set<string>
+  queue: Job[]; working: boolean; polling?: Promise<void>
+  cancelSyncTimer?: () => void; syncPass?: SyncPass; lastCode: Code | null
+}
+type Ticket<T> = { panel: string; gen: Generation; expires: number; value: T }
 
-const MAX_TRANSCRIPT_PER_GROUP = 30
-const MAX_ACTIVITY_ITEMS = 40
-
-function tokenSecretKey(bindingId: string): string {
-  return `tg_token:${bindingId}`
+export type BridgeDeps = {
+  telegram: TelegramApi
+  orca: OrcaAdapter
+  retired: Set<string>
+  wall?: () => number
+  now?: () => number
+  wait?: typeof delay
+  syncTimer?: (action: () => void, delayMs: number) => () => void
 }
 
-function makeId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
-}
-
-/** Strips `undefined` object keys so Orca's strict JSON validator always accepts payloads. */
-function toPlainJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve()
-  return new Promise<void>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer)
-      resolve()
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-export interface BridgeEngineDeps {
-  telegram?: TelegramApiAdapter
-  orcaCli?: OrcaCliAdapter
-  downloadDir?: string
-}
+const MAX_PENDING = 8
+const TICKET_MS = 60000
+const POLL_GAP = 90000
+const CLOCK_SKEW = 5000
 
 export class BridgeEngine {
-  private readonly orca: OrcaWorkerApi
-  private readonly telegram: TelegramApiAdapter
-  private readonly orcaCli: OrcaCliAdapter
-  private readonly downloadDir: string
+  private readonly store: BindingStore
+  private readonly runs = new Map<string, Run>()
+  private readonly failures = new Map<string, Code>()
+  private readonly selection = new Map<string, Ticket<BotSelection>>()
+  private readonly reviews = new Map<string, Ticket<BindingSecret>>()
+  private control = new AbortController()
+  private gen: Generation | undefined
+  private checking: Promise<void> | undefined
+  private language: Language = DEFAULT_LANGUAGE
+  private compatibility: Snapshot['compatibility'] = 'unchecked'
+  private revision = randomTicket()
+  private lastCode: Code | null = null
+  private dead = false
+  private readonly wall: () => number
+  private readonly now: () => number
+  private readonly wait: typeof delay
 
-  private settings: BridgeSettings = { ...DEFAULT_BRIDGE_SETTINGS }
-  private orcaBots: OrcaBotInfo[] = []
-  private bindings: BotBinding[] = []
-  private groups: GroupConfig[] = []
-  private access: AccessControlConfig = { allowedUserIds: [], allowedGroupIds: [], pairingCode: null }
-  private transcripts: Record<string, GroupTranscriptEntry[]> = {}
-  private watermarks: Record<string, SyncWatermark> = {}
-  private dedicatedChats: Record<string, string> = {}
-  private activity: BridgeActivityItem[] = []
-  private statuses: Record<string, BotRuntimeStatus> = {}
-
-  private running = false
-  private lastError: string | null = null
-  private loaded = false
-  private disposed = false
-
-  private pollControllers = new Map<string, AbortController>()
-  private groupTurnControllers = new Map<number, AbortController>()
-  private botQueues = new Map<string, Promise<void>>()
-  private syncInFlight = new Set<string>()
-  private tgTurnActive = new Set<string>()
-  private syncTimer: ReturnType<typeof setInterval> | null = null
-
-  private readonly deduplicator = new SeenMessageDeduplicator()
-  private readonly echoSuppressor = new EchoSuppressor()
-
-  constructor(orca: OrcaWorkerApi, deps?: BridgeEngineDeps) {
-    this.orca = orca
-    this.downloadDir = deps?.downloadDir ?? path.join(os.homedir(), '.orca', 'telegram-bridge', 'downloads')
-    this.telegram =
-      deps?.telegram ??
-      new HttpTelegramClient(() => ({
-        apiBaseUrl: this.settings.apiBaseUrl,
-        proxyUrl: this.settings.proxyUrl
-      }))
-    this.orcaCli = deps?.orcaCli ?? new ExecOrcaCliAdapter(() => this.settings.orcaCliPath)
+  constructor(private readonly host: OrcaWorkerApi, private readonly deps: BridgeDeps) {
+    this.store = new BindingStore(host.storage, host.secrets, () => this.invalidate('storage_failed'))
+    this.wall = deps.wall ?? Date.now
+    this.now = deps.now ?? (() => performance.now())
+    this.wait = deps.wait ?? delay
   }
 
   async init(): Promise<void> {
-    if (this.loaded) return
-    await this.loadSettings()
-    await this.loadState()
-    this.loaded = true
-    await this.updateStatusBar()
+    await this.store.init()
+    await this.refreshLanguage()
+  }
 
-    // Auto-start only if setting is enabled AND there is at least one enabled binding with a stored secret token
-    if (this.settings.autoStart && this.bindings.some((b) => b.enabled && b.hasToken)) {
-      let hasAnyToken = false
-      for (const b of this.bindings) {
-        if (!b.enabled) continue
-        const tok = await this.orca.secrets.get(tokenSecretKey(b.id))
-        if (tok) {
-          hasAnyToken = true
-          break
+  async pulse(): Promise<void> {
+    if (this.dead) fail('stopped')
+    await this.store.verifyIndex()
+  }
+
+  indexChanged(key: string): void {
+    this.store.onChange(key)
+  }
+
+  async refreshLanguage(): Promise<void> {
+    try {
+      this.language = languageOf(await this.host.settings.get('language'))
+    } catch {
+      this.language = DEFAULT_LANGUAGE
+    }
+    this.changed()
+  }
+
+  async setLanguage(language: Language): Promise<void> {
+    await this.host.settings.set('language', language)
+    this.language = language
+    this.changed()
+  }
+
+  state(): Snapshot {
+    return {
+      revision: this.revision, language: this.language, compatibility: this.compatibility, lastCode: this.lastCode,
+      bindings: this.store.slots.map((slot) => {
+        const run = this.runs.get(slot.id)
+        return {
+          id: slot.id, state: run?.state ?? (slot.phase === 'ready' && !this.failures.has(slot.id) &&
+            this.lastCode !== 'storage_failed' ? 'stopped' : 'blocked'),
+          revision: run?.revision ?? '', verified: run?.state === 'verified',
+          sync: run?.sync ?? false, mirror: run?.mirror ?? false, upload: run?.upload ?? false,
+          hasSession: run?.session !== undefined, pendingCount: (run?.queue.length ?? 0) + (run?.working ? 1 : 0),
+          chatWindow: run?.chatWindow ?? 'normal',
+          lastCode: run?.lastCode ?? this.failures.get(slot.id) ?? (slot.phase !== 'ready' ? 'storage_failed' : null)
         }
-      }
-      if (hasAnyToken) {
-        await this.startAll()
-      }
-    }
-  }
-
-  async dispose(): Promise<void> {
-    this.disposed = true
-    await this.stopAll()
-  }
-
-  async reloadSettings(): Promise<void> {
-    const prevLang = this.settings.language
-    await this.loadSettings()
-    if (this.running) {
-      this.restartSyncTimer()
-    }
-    if (prevLang !== this.settings.language) {
-      void this.refreshAllBotCommands()
-    }
-    this.broadcastState()
-  }
-
-  private getLocale(): ResolvedLocale {
-    const sysLocale = process.env.LC_ALL || process.env.LANG || ''
-    return resolveLocale(this.settings.language, sysLocale)
-  }
-
-  async setLanguage(language: PluginLanguage): Promise<BridgeSnapshot> {
-    this.settings = { ...this.settings, language }
-    try {
-      await this.orca.settings.set('language', language)
-    } catch {
-      // ignore if settings write unavailable
-    }
-    void this.refreshAllBotCommands()
-    this.broadcastState()
-    return this.getSnapshot()
-  }
-
-  private async refreshAllBotCommands(): Promise<void> {
-    for (const b of this.bindings) {
-      if (!b.enabled || !b.hasToken) continue
-      const token = await this.orca.secrets.get(tokenSecretKey(b.id))
-      if (token) void this.registerBotCommands(token)
-    }
-  }
-
-  private async loadSettings(): Promise<void> {
-    try {
-      const raw = (await this.orca.settings.get()) as Record<string, unknown>
-      this.settings = {
-        language:
-          raw.language === 'en' || raw.language === 'zh' || raw.language === 'auto'
-            ? raw.language
-            : DEFAULT_BRIDGE_SETTINGS.language,
-        autoStart: typeof raw.autoStart === 'boolean' ? raw.autoStart : DEFAULT_BRIDGE_SETTINGS.autoStart,
-        apiBaseUrl: typeof raw.apiBaseUrl === 'string' && raw.apiBaseUrl.trim() ? raw.apiBaseUrl.trim() : DEFAULT_BRIDGE_SETTINGS.apiBaseUrl,
-        proxyUrl: typeof raw.proxyUrl === 'string' ? raw.proxyUrl.trim() : DEFAULT_BRIDGE_SETTINGS.proxyUrl,
-        pollTimeoutSec: typeof raw.pollTimeoutSec === 'number' ? Math.max(5, Math.min(50, raw.pollTimeoutSec)) : DEFAULT_BRIDGE_SETTINGS.pollTimeoutSec,
-        orcaSyncIntervalSec: typeof raw.orcaSyncIntervalSec === 'number' ? Math.max(2, Math.min(60, raw.orcaSyncIntervalSec)) : DEFAULT_BRIDGE_SETTINGS.orcaSyncIntervalSec,
-        replyTimeoutSec: typeof raw.replyTimeoutSec === 'number' ? Math.max(30, Math.min(600, raw.replyTimeoutSec)) : DEFAULT_BRIDGE_SETTINGS.replyTimeoutSec,
-        defaultGroupMode:
-          raw.defaultGroupMode === 'mention' || raw.defaultGroupMode === 'lead' || raw.defaultGroupMode === 'broadcast'
-            ? raw.defaultGroupMode
-            : DEFAULT_BRIDGE_SETTINGS.defaultGroupMode,
-        maxBotHops: typeof raw.maxBotHops === 'number' ? Math.max(0, Math.min(8, raw.maxBotHops)) : DEFAULT_BRIDGE_SETTINGS.maxBotHops,
-        mirrorUserFromOrca:
-          typeof raw.mirrorUserFromOrca === 'boolean' ? raw.mirrorUserFromOrca : DEFAULT_BRIDGE_SETTINGS.mirrorUserFromOrca,
-        orcaCliPath: typeof raw.orcaCliPath === 'string' ? raw.orcaCliPath.trim() : DEFAULT_BRIDGE_SETTINGS.orcaCliPath
-      }
-    } catch {
-      this.settings = { ...DEFAULT_BRIDGE_SETTINGS }
-    }
-  }
-
-  private async loadState(): Promise<void> {
-    const [bindings, groups, access, transcripts, watermarks, dedicatedChats, activity, cachedBots] =
-      await Promise.all([
-        this.orca.storage.get(STORAGE_KEYS.bindings),
-        this.orca.storage.get(STORAGE_KEYS.groups),
-        this.orca.storage.get(STORAGE_KEYS.access),
-        this.orca.storage.get(STORAGE_KEYS.transcripts),
-        this.orca.storage.get(STORAGE_KEYS.watermarks),
-        this.orca.storage.get(STORAGE_KEYS.dedicatedChats),
-        this.orca.storage.get(STORAGE_KEYS.activity),
-        this.orca.storage.get(STORAGE_KEYS.orcaBotsCache)
-      ])
-
-    this.bindings = Array.isArray(bindings) ? (bindings as unknown as BotBinding[]) : []
-    this.groups = Array.isArray(groups) ? (groups as unknown as GroupConfig[]) : []
-    const accessObj =
-      access && typeof access === 'object' && !Array.isArray(access)
-        ? (access as unknown as Partial<AccessControlConfig>)
-        : null
-    this.access = accessObj
-      ? {
-          allowedUserIds: Array.isArray(accessObj.allowedUserIds) ? accessObj.allowedUserIds : [],
-          allowedGroupIds: Array.isArray(accessObj.allowedGroupIds) ? accessObj.allowedGroupIds : [],
-          pairingCode: typeof accessObj.pairingCode === 'string' ? accessObj.pairingCode : null
-        }
-      : { allowedUserIds: [], allowedGroupIds: [], pairingCode: null }
-    this.transcripts =
-      transcripts && typeof transcripts === 'object' && !Array.isArray(transcripts)
-        ? (transcripts as unknown as Record<string, GroupTranscriptEntry[]>)
-        : {}
-    this.watermarks =
-      watermarks && typeof watermarks === 'object' && !Array.isArray(watermarks)
-        ? (watermarks as unknown as Record<string, SyncWatermark>)
-        : {}
-    this.dedicatedChats =
-      dedicatedChats && typeof dedicatedChats === 'object' && !Array.isArray(dedicatedChats)
-        ? (dedicatedChats as unknown as Record<string, string>)
-        : {}
-    this.activity = Array.isArray(activity) ? (activity as unknown as BridgeActivityItem[]) : []
-    this.orcaBots = Array.isArray(cachedBots) ? (cachedBots as unknown as OrcaBotInfo[]) : []
-
-    for (const b of this.bindings) {
-      this.statuses[b.id] = { bindingId: b.id, state: 'stopped', inFlightCount: 0 }
-    }
-  }
-
-  private async saveBindings(): Promise<void> {
-    await this.orca.storage.set(STORAGE_KEYS.bindings, toPlainJson(this.bindings) as unknown as never)
-  }
-
-  private async saveGroups(): Promise<void> {
-    await this.orca.storage.set(STORAGE_KEYS.groups, toPlainJson(this.groups) as unknown as never)
-  }
-
-  private async saveAccess(): Promise<void> {
-    await this.orca.storage.set(STORAGE_KEYS.access, toPlainJson(this.access) as unknown as never)
-  }
-
-  private async saveTranscripts(): Promise<void> {
-    await this.orca.storage.set(STORAGE_KEYS.transcripts, toPlainJson(this.transcripts) as unknown as never)
-  }
-
-  private async saveWatermarks(): Promise<void> {
-    await this.orca.storage.set(STORAGE_KEYS.watermarks, toPlainJson(this.watermarks) as unknown as never)
-  }
-
-  private async saveDedicatedChats(): Promise<void> {
-    await this.orca.storage.set(STORAGE_KEYS.dedicatedChats, toPlainJson(this.dedicatedChats) as unknown as never)
-  }
-
-  private async recordActivity(item: Omit<BridgeActivityItem, 'id' | 'timestamp'>): Promise<void> {
-    const entry: BridgeActivityItem = toPlainJson({
-      id: makeId('act'),
-      timestamp: Date.now(),
-      ...item
-    })
-    this.activity = [entry, ...this.activity].slice(0, MAX_ACTIVITY_ITEMS)
-    try {
-      await this.orca.storage.set(STORAGE_KEYS.activity, toPlainJson(this.activity) as unknown as never)
-    } catch {
-      // non-fatal
-    }
-    this.orca.panels.post('bridge.activity', entry as unknown as never)
-  }
-
-  getSnapshot(): BridgeSnapshot {
-    return toPlainJson({
-      running: this.running,
-      orcaBots: this.orcaBots,
-      bindings: this.bindings,
-      groups: this.groups,
-      access: this.access,
-      statuses: { ...this.statuses },
-      activity: this.activity,
-      settings: { ...this.settings },
-      lastError: this.lastError
-    })
-  }
-
-  private broadcastState(): void {
-    if (this.disposed) return
-    this.orca.panels.post('bridge.stateChanged', this.getSnapshot() as unknown as never)
-  }
-
-  private async updateStatusBar(): Promise<void> {
-    if (this.disposed) return
-    const enabledCount = this.bindings.filter((b) => b.enabled && b.hasToken).length
-    const pollingCount = Object.values(this.statuses).filter((s) => s.state === 'polling').length
-    const errorCount = Object.values(this.statuses).filter((s) => s.state === 'error').length
-
-    let text = 'TG: Idle'
-    let tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' = 'neutral'
-    let tooltip = 'Telegram Bridge — click to start'
-
-    if (this.running) {
-      if (errorCount > 0) {
-        text = `TG: ${pollingCount}/${enabledCount} (${errorCount} err)`
-        tone = 'warning'
-        tooltip = 'Telegram Bridge running with errors — click to stop'
-      } else if (pollingCount > 0) {
-        text = `TG: ${pollingCount}/${enabledCount} Online`
-        tone = 'success'
-        tooltip = `Telegram Bridge active (${pollingCount} bots, ${this.groups.length} groups)`
-      } else {
-        text = `TG: Connecting`
-        tone = 'accent'
-        tooltip = 'Telegram Bridge connecting...'
-      }
-    } else if (enabledCount > 0) {
-      text = `TG: Paused (${enabledCount})`
-      tone = 'neutral'
-      tooltip = 'Telegram Bridge paused — click to start'
-    }
-
-    try {
-      await this.orca.host.call('statusBar.update', {
-        id: 'bridge-status',
-        text,
-        tone,
-        tooltip
-      })
-    } catch {
-      // ignore if status bar is unavailable in headless/test environments
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Orca Bot Discovery
-  // ---------------------------------------------------------------------------
-
-  async refreshOrcaBots(): Promise<OrcaBotInfo[]> {
-    try {
-      const bots = await this.orcaCli.listBots()
-      this.orcaBots = bots
-      this.lastError = null
-      await this.orca.storage.set(STORAGE_KEYS.orcaBotsCache, bots as unknown as never)
-
-      // Update homeChatId & names on existing bindings if missing
-      let changed = false
-      for (const binding of this.bindings) {
-        const match = bots.find((b) => b.id === binding.orcaBotId || b.name === binding.orcaBotName)
-        if (match) {
-          if (binding.orcaBotName !== match.name) {
-            binding.orcaBotName = match.name
-            changed = true
-          }
-          if (binding.orcaAgent !== match.agent) {
-            binding.orcaAgent = match.agent
-            changed = true
-          }
-          if (binding.chatTargetMode === 'home' && !binding.targetChatId && match.homeChatId) {
-            binding.targetChatId = match.homeChatId
-            changed = true
-          }
-        }
-      }
-      if (changed) await this.saveBindings()
-      this.broadcastState()
-      return bots
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      this.lastError = msg
-      this.orca.log(`[telegram-bridge] refreshOrcaBots failed: ${msg}`)
-      this.broadcastState()
-      throw err
-    }
-  }
-
-  async listBotChats(orcaBotName: string): Promise<OrcaChatInfo[]> {
-    return this.orcaCli.listBotChats(orcaBotName)
-  }
-
-  // ---------------------------------------------------------------------------
-  // Bot Binding CRUD
-  // ---------------------------------------------------------------------------
-
-  async saveBinding(input: {
-    id?: string
-    orcaBotId: string
-    orcaBotName: string
-    orcaAgent?: string
-    token?: string
-    enabled?: boolean
-    chatTargetMode?: ChatTargetMode
-    targetChatId?: string | null
-    dmTelegramChatId?: number | null
-    mirrorOrcaToTelegram?: boolean
-  }): Promise<BotBinding> {
-    const existing = this.bindings.find(
-      (b) => (input.id && b.id === input.id) || b.orcaBotId === input.orcaBotId
-    )
-    const id = existing?.id ?? input.id ?? input.orcaBotId
-    const trimmedToken = (input.token ?? '').trim()
-
-    let telegramBotId = existing?.telegramBotId ?? null
-    let telegramUsername = existing?.telegramUsername ?? null
-    let telegramFirstName = existing?.telegramFirstName ?? null
-    let hasToken = existing?.hasToken ?? false
-
-    if (trimmedToken) {
-      // Validate token immediately against Telegram getMe
-      const me = await this.telegram.getMe(trimmedToken)
-      telegramBotId = me.id
-      telegramUsername = me.username ?? null
-      telegramFirstName = me.first_name ?? null
-      hasToken = true
-      await this.orca.secrets.set(tokenSecretKey(id), trimmedToken)
-      // Best-effort command menu registration
-      void this.registerBotCommands(trimmedToken)
-    }
-
-    const matchedOrcaBot = this.orcaBots.find((b) => b.id === input.orcaBotId || b.name === input.orcaBotName)
-    const chatTargetMode: ChatTargetMode = input.chatTargetMode ?? existing?.chatTargetMode ?? 'home'
-    let resolvedTargetChatId =
-      input.targetChatId !== undefined
-        ? input.targetChatId
-        : existing?.targetChatId ?? matchedOrcaBot?.homeChatId ?? null
-    let activeChatTitle = existing?.activeChatTitle ?? (chatTargetMode === 'home' ? 'Home' : null)
-
-    if (chatTargetMode === 'home' && existing?.chatTargetMode !== 'home') {
-      resolvedTargetChatId = matchedOrcaBot?.homeChatId ?? null
-      activeChatTitle = 'Home'
-      if (existing?.dmTelegramChatId !== null && existing?.dmTelegramChatId !== undefined) {
-        delete this.dedicatedChats[`${id}:${existing.dmTelegramChatId}`]
-        await this.saveDedicatedChats()
-      }
-    }
-
-    const binding: BotBinding = {
-      id,
-      orcaBotId: input.orcaBotId,
-      orcaBotName: input.orcaBotName,
-      orcaAgent: input.orcaAgent ?? matchedOrcaBot?.agent ?? existing?.orcaAgent ?? 'antigravity',
-      enabled: input.enabled ?? existing?.enabled ?? true,
-      hasToken,
-      telegramBotId,
-      telegramUsername,
-      telegramFirstName,
-      chatTargetMode,
-      targetChatId: resolvedTargetChatId,
-      activeChatTitle,
-      dmTelegramChatId:
-        input.dmTelegramChatId !== undefined ? input.dmTelegramChatId : existing?.dmTelegramChatId ?? null,
-      mirrorOrcaToTelegram:
-        input.mirrorOrcaToTelegram !== undefined
-          ? input.mirrorOrcaToTelegram
-          : existing?.mirrorOrcaToTelegram ?? true,
-      lastUpdateOffset: existing?.lastUpdateOffset ?? 0
-    }
-
-    if (existing) {
-      this.bindings = this.bindings.map((b) => (b.id === id ? binding : b))
-    } else {
-      this.bindings = [...this.bindings, binding]
-      this.statuses[id] = { bindingId: id, state: 'stopped', inFlightCount: 0 }
-    }
-
-    await this.saveBindings()
-    await this.recordActivity({
-      direction: 'system',
-      botName: binding.orcaBotName,
-      chatLabel: binding.telegramUsername ? `@${binding.telegramUsername}` : 'Bot Binding',
-      summary: existing ? 'Updated Telegram bot binding' : 'Bound Orca bot to Telegram bot',
-      status: 'ok'
-    })
-
-    // Auto-generate a one-time pairing code on first binding if no user is authorized yet
-    if (this.access.allowedUserIds.length === 0 && !this.access.pairingCode && binding.hasToken) {
-      const code = String(100000 + (crypto.randomBytes(3).readUIntBE(0, 3) % 900000))
-      this.access = { ...this.access, pairingCode: code }
-      await this.saveAccess()
-    }
-
-    // Sync poller state (and auto-start bridge on first enabled binding when autoStart is on)
-    if (this.running) {
-      this.stopBotPoller(id)
-      if (binding.enabled && binding.hasToken) {
-        this.startBotPoller(binding.id)
-      }
-    } else if (this.settings.autoStart && binding.enabled && binding.hasToken) {
-      await this.startAll()
-      return binding
-    }
-
-    await this.updateStatusBar()
-    this.broadcastState()
-    return binding
-  }
-
-  async switchBindingChat(input: {
-    bindingId: string
-    mode: 'home' | 'dedicated' | 'new'
-    chatId?: string | null
-    chatTitle?: string | null
-  }): Promise<BotBinding> {
-    const binding = this.bindings.find((b) => b.id === input.bindingId)
-    if (!binding) throw new Error(`Binding not found: ${input.bindingId}`)
-    await this.applyChatSwitch(binding, binding.dmTelegramChatId ?? undefined, input)
-    return binding
-  }
-
-  async deleteBinding(bindingId: string): Promise<void> {
-    this.stopBotPoller(bindingId)
-    const removed = this.bindings.find((b) => b.id === bindingId)
-    this.bindings = this.bindings.filter((b) => b.id !== bindingId)
-    delete this.statuses[bindingId]
-    delete this.watermarks[bindingId]
-    await this.orca.secrets.delete(tokenSecretKey(bindingId))
-
-    // Remove from group member lists
-    for (const g of this.groups) {
-      g.memberBindingIds = g.memberBindingIds.filter((id) => id !== bindingId)
-      if (g.leadBindingId === bindingId) g.leadBindingId = null
-    }
-
-    await Promise.all([this.saveBindings(), this.saveGroups(), this.saveWatermarks()])
-    if (removed) {
-      await this.recordActivity({
-        direction: 'system',
-        botName: removed.orcaBotName,
-        chatLabel: removed.telegramUsername ? `@${removed.telegramUsername}` : 'Unbound',
-        summary: 'Removed Telegram bot binding',
-        status: 'ok'
       })
     }
-    await this.updateStatusBar()
-    this.broadcastState()
   }
 
-  async testBinding(bindingId: string): Promise<{ ok: boolean; username: string | null; firstName: string | null }> {
-    const binding = this.bindings.find((b) => b.id === bindingId)
-    if (!binding) throw new Error(`Binding not found: ${bindingId}`)
-    const token = await this.orca.secrets.get(tokenSecretKey(bindingId))
-    if (!token) throw new Error('No Telegram Bot Token saved for this binding')
-
-    const me = await this.telegram.getMe(token)
-    binding.telegramBotId = me.id
-    binding.telegramUsername = me.username ?? null
-    binding.telegramFirstName = me.first_name ?? null
-    binding.hasToken = true
-    await this.saveBindings()
-    this.broadcastState()
-    return { ok: true, username: me.username ?? null, firstName: me.first_name ?? null }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Group Management
-  // ---------------------------------------------------------------------------
-
-  async saveGroup(input: {
-    chatId: number
-    title?: string
-    type?: 'group' | 'supergroup'
-    enabled?: boolean
-    mode?: GroupMode
-    leadBindingId?: string | null
-    memberBindingIds?: string[]
-    allowBotToBotMentions?: boolean
-    maxBotHops?: number
-    mirrorOrcaToTelegram?: boolean
-  }): Promise<GroupConfig> {
-    const existing = this.groups.find((g) => g.chatId === input.chatId)
-    const group: GroupConfig = {
-      chatId: input.chatId,
-      title: input.title ?? existing?.title ?? `Group ${input.chatId}`,
-      type: input.type ?? existing?.type ?? 'supergroup',
-      enabled: input.enabled ?? existing?.enabled ?? true,
-      mode: input.mode ?? existing?.mode ?? this.settings.defaultGroupMode,
-      leadBindingId:
-        input.leadBindingId !== undefined ? input.leadBindingId : existing?.leadBindingId ?? null,
-      memberBindingIds: input.memberBindingIds ?? existing?.memberBindingIds ?? [],
-      allowBotToBotMentions:
-        input.allowBotToBotMentions !== undefined
-          ? input.allowBotToBotMentions
-          : existing?.allowBotToBotMentions ?? true,
-      maxBotHops:
-        input.maxBotHops !== undefined ? input.maxBotHops : existing?.maxBotHops ?? this.settings.maxBotHops,
-      mirrorOrcaToTelegram:
-        input.mirrorOrcaToTelegram !== undefined
-          ? input.mirrorOrcaToTelegram
-          : existing?.mirrorOrcaToTelegram ?? false,
-      lastActiveAt: Date.now()
+  async preflight(caller: Caller): Promise<void> {
+    if (this.gen) {
+      const op = this.operation(caller, this.gen)
+      await this.verify(this.gen, op)
+      return
     }
-
-    if (existing) {
-      this.groups = this.groups.map((g) => (g.chatId === input.chatId ? group : g))
-    } else {
-      this.groups = [...this.groups, group]
-    }
-    await this.saveGroups()
-    this.broadcastState()
-    return group
-  }
-
-  async deleteGroup(chatId: number): Promise<void> {
-    this.cancelGroupTurn(chatId)
-    this.groups = this.groups.filter((g) => g.chatId !== chatId)
-    delete this.transcripts[String(chatId)]
-    await Promise.all([this.saveGroups(), this.saveTranscripts()])
-    this.broadcastState()
-  }
-
-  // ---------------------------------------------------------------------------
-  // Access Control & Pairing
-  // ---------------------------------------------------------------------------
-
-  async generatePairingCode(): Promise<string> {
-    const code = String(100000 + (crypto.randomBytes(3).readUIntBE(0, 3) % 900000))
-    this.access = { ...this.access, pairingCode: code }
-    await this.saveAccess()
-    this.broadcastState()
-    return code
-  }
-
-  async updateAccess(input: {
-    allowedUserIds?: number[]
-    allowedGroupIds?: number[]
-    clearPairingCode?: boolean
-  }): Promise<AccessControlConfig> {
-    this.access = {
-      allowedUserIds: input.allowedUserIds ?? this.access.allowedUserIds,
-      allowedGroupIds: input.allowedGroupIds ?? this.access.allowedGroupIds,
-      pairingCode: input.clearPairingCode ? null : this.access.pairingCode
-    }
-    await this.saveAccess()
-    this.broadcastState()
-    return this.access
-  }
-
-  // ---------------------------------------------------------------------------
-  // Bridge Lifecycle (Start / Stop Polling + Bidirectional Sync Timer)
-  // ---------------------------------------------------------------------------
-
-  async startAll(): Promise<void> {
-    if (this.disposed) return
-    this.running = true
-    this.lastError = null
-
-    for (const binding of this.bindings) {
-      if (binding.enabled && binding.hasToken) {
-        this.startBotPoller(binding.id)
+    if (this.checking) fail('busy')
+    const op = this.operation(caller)
+    const flight = (async () => {
+      try {
+        const authority = await this.deps.orca.preflight(op.signal, op.guard)
+        op.guard()
+        this.gen = { authority, cancel: new AbortController() }
+        this.compatibility = 'ready'
+        this.lastCode = null
+        this.changed()
+      } catch (error) {
+        op.guard()
+        this.invalidate(codeOf(error, 'review_required'))
+        throw error
       }
+    })()
+    this.checking = flight
+    try {
+      await flight
+    } finally {
+      if (this.checking === flight) this.checking = undefined
     }
-
-    this.restartSyncTimer()
-    await this.updateStatusBar()
-    this.broadcastState()
-    this.orca.log(`[telegram-bridge] Started bridge (${this.pollControllers.size} active bot pollers)`)
   }
 
-  async stopAll(): Promise<void> {
-    this.running = false
-    for (const [id, ctrl] of this.pollControllers) {
-      ctrl.abort(new Error('Bridge stopped'))
-      if (this.statuses[id]) {
-        this.statuses[id] = { ...this.statuses[id], state: 'stopped' }
-      }
-    }
-    this.pollControllers.clear()
-
-    for (const ctrl of this.groupTurnControllers.values()) {
-      ctrl.abort(new Error('Bridge stopped'))
-    }
-    this.groupTurnControllers.clear()
-
-    if (this.syncTimer) {
-      clearInterval(this.syncTimer)
-      this.syncTimer = null
-    }
-
-    await this.updateStatusBar()
-    this.broadcastState()
-    this.orca.log('[telegram-bridge] Stopped bridge')
+  async resolveBot(bot: string, folder: string, agent: Agent, caller: Caller): Promise<{ selection: string; bot: string; folder: string; agent: Agent }> {
+    const gen = this.current()
+    const op = this.operation(caller, gen)
+    const target = await this.deps.orca.resolve(bot, folder, agent, gen.authority, op.signal, op.guard)
+    op.guard()
+    const selection = this.issue(this.selection, target, gen, caller.panel)
+    return { selection, bot: target.name, folder: target.folder, agent: target.agent }
   }
 
-  async toggleRunning(): Promise<boolean> {
-    if (this.running) {
-      await this.stopAll()
+  async bind(selection: string, owner: string, token: string, caller: Caller): Promise<{ id: string }> {
+    const gen = this.current()
+    const op = this.operation(caller, gen)
+    const target = this.consume(this.selection, selection, gen, caller.panel)
+    const botId = tokenBotId(token)
+    if (!ownerId(owner) || !botId || botId === owner) fail('invalid_input')
+    await this.verify(gen, op)
+    await this.store.checkOwner(owner, op.guard)
+    if (await this.deps.telegram.getMe(token, op) !== botId) fail('review_required')
+    op.guard()
+    await this.deps.telegram.assertNoWebhook(token, op)
+    await this.verify(gen, op)
+    const id = await this.store.bind(target, owner, botId, token, op.guard)
+    op.guard()
+    this.changed()
+    return { id }
+  }
+
+  async review(id: string, caller: Caller): Promise<BindingCard> {
+    if (this.failures.get(id) === 'storage_failed') fail('storage_failed')
+    const gen = this.current()
+    const op = this.operation(caller, gen)
+    await this.verify(gen, op)
+    const binding = await this.store.read(id, op.guard)
+    op.guard()
+    await this.verifyTarget(binding, gen, op)
+    const current = await this.store.read(id, op.guard)
+    if (JSON.stringify(binding) !== JSON.stringify(current)) fail('review_required')
+    op.guard()
+    const ticket = this.issue(this.reviews, binding, gen, caller.panel)
+    const { target, ownerId, tgBotId } = binding
+    return { id, bot: target.name, folder: target.folder, agent: target.agent, ownerId, tgBotId, ticket }
+  }
+
+  async start(id: string, ticket: string, owner: string, caller: Caller): Promise<void> {
+    const gen = this.current()
+    const op = this.operation(caller, gen)
+    const expected = this.consume(this.reviews, ticket, gen, caller.panel)
+    if (expected.id !== id || expected.ownerId !== owner || this.runs.has(id)) fail('denied')
+    await this.verify(gen, op)
+    const current = await this.store.read(id, op.guard)
+    if (JSON.stringify(expected) !== JSON.stringify(current)) fail('review_required')
+    await this.admit(current, gen, op)
+  }
+
+  stop(id: string): void {
+    this.cancelControls()
+    const run = this.runs.get(id)
+    if (run) this.retire(run)
+    if (this.failures.get(id) !== 'storage_failed') this.failures.delete(id)
+    this.changed()
+  }
+
+  stopAll(): void {
+    this.cancelControls()
+    this.dropRuns()
+    for (const [id, code] of this.failures) if (code !== 'storage_failed') this.failures.delete(id)
+    this.changed()
+  }
+
+  async revoke(id: string): Promise<void> {
+    this.stop(id)
+    this.failures.set(id, 'storage_failed')
+    this.changed()
+    try {
+      await this.store.revoke(id)
+      this.failures.delete(id)
+    } finally {
+      this.changed()
+    }
+  }
+
+  async resetChat(id: string, revision: string, caller: Caller): Promise<void> {
+    const prior = this.runFor(id, revision)
+    this.stop(id)
+    const op = this.operation(caller, prior.gen)
+    await this.verify(prior.gen, op)
+    const binding = await this.store.read(id, op.guard)
+    if (JSON.stringify(binding) !== JSON.stringify(prior.binding)) fail('review_required')
+    await this.admit(binding, prior.gen, op)
+  }
+
+  async setFlag(id: string, revision: string, flag: Flag, on: boolean, caller: Caller): Promise<void> {
+    const run = this.runFor(id, revision)
+    if (on && (run.state !== 'verified' || (flag !== 'upload' && !run.session) ||
+        (flag === 'mirror' && !run.sync))) fail('denied')
+    if (on) {
+      const authorized = await this.authorize(run, this.runOperation(run, undefined, caller))
+      authorized()
+      this.runFor(id, revision)
+    }
+    if (flag === 'upload') {
+      run.upload = on
+      run.fileCancel.abort()
+      run.fileCancel = new AbortController()
+      run.outbox.close()
+      run.fileTickets.clear()
     } else {
-      await this.startAll()
+      run[flag] = on
+      if (!run.sync) run.mirror = false
+      const old = run.syncCancel
+      run.syncCancel = new AbortController()
+      run.syncPass = undefined
+      old.abort()
+      run.baseline = null
+      this.schedule(run, 0)
     }
-    return this.running
+    run.revision = randomTicket()
+    this.changed()
   }
 
-  private restartSyncTimer(): void {
-    if (this.syncTimer) {
-      clearInterval(this.syncTimer)
-      this.syncTimer = null
-    }
-    const intervalMs = Math.max(2000, this.settings.orcaSyncIntervalSec * 1000)
-    this.syncTimer = setInterval(() => {
-      void this.syncAllOrcaChats()
-    }, intervalMs)
-  }
-
-  private stopBotPoller(bindingId: string): void {
-    const ctrl = this.pollControllers.get(bindingId)
-    if (ctrl) {
-      ctrl.abort(new Error('Bot poller stopped'))
-      this.pollControllers.delete(bindingId)
-    }
-    if (this.statuses[bindingId]) {
-      this.statuses[bindingId] = { ...this.statuses[bindingId], state: 'stopped' }
+  async syncNow(id: string, revision: string, caller: Caller): Promise<void> {
+    const run = this.runFor(id, revision)
+    if (!run.sync || !run.session) fail('denied')
+    const op = this.runOperation(run, run.syncCancel, caller)
+    op.guard()
+    const session = run.session
+    const pass = this.requestSync(run, session, false)
+    const needsLaterSample = pass.sampled && !pass.catchUp
+    await this.waitSync(pass, op)
+    if (needsLaterSample) {
+      op.guard()
+      await this.waitSync(this.requestSync(run, session, false, true), op)
     }
   }
 
-  private startBotPoller(bindingId: string): void {
-    this.stopBotPoller(bindingId)
-    const ctrl = new AbortController()
-    this.pollControllers.set(bindingId, ctrl)
-    this.statuses[bindingId] = {
-      bindingId,
-      state: 'connecting',
-      inFlightCount: this.statuses[bindingId]?.inFlightCount ?? 0
-    }
-    void this.runPollerLoop(bindingId, ctrl.signal)
+  async sendText(id: string, revision: string, input: string, caller: Caller): Promise<void> {
+    const run = this.runFor(id, revision)
+    const op = this.runOperation(run, undefined, caller)
+    const text = outText(input, run.binding.token, run.nonces)
+    await this.enqueue(run, async () => {
+      await this.forwardText(run, text, undefined, op)
+    })
   }
 
-  private async runPollerLoop(bindingId: string, signal: AbortSignal): Promise<void> {
-    let backoffMs = 2000
-    let commandsRegistered = false
+  async prepareFile(id: string, revision: string, name: string, caller: Caller): Promise<Preview> {
+    const run = this.runFor(id, revision)
+    if (!run.upload) fail('denied')
+    const op = this.runOperation(run, run.fileCancel, caller)
+    const authorized = await this.authorize(run, op)
+    authorized()
+    const preview = await run.outbox.prepare(name, caller.panel, op.guard, op.signal)
+    op.guard()
+    run.fileTickets.clear()
+    run.fileTickets.set(preview.ticket, caller.panel)
+    return { ...preview, bot: run.binding.target.name, ownerId: run.binding.ownerId, tgBotId: run.binding.tgBotId }
+  }
 
-    while (!signal.aborted && !this.disposed && this.running) {
-      const binding = this.bindings.find((b) => b.id === bindingId)
-      if (!binding || !binding.enabled) break
+  async confirmFile(ticket: string, caller: Caller): Promise<void> {
+    const run = [...this.runs.values()].find((run) => run.fileTickets.get(ticket) === caller.panel)
+    if (!run || !run.upload) fail('expired')
+    const op = this.runOperation(run, run.fileCancel, caller)
+    const confirmation = run.outbox.confirm(ticket, caller.panel, op.guard, op.signal, async (bytes, check) => {
+      await this.deliver(run, () => this.deps.telegram.sendDocument(run.binding, bytes, {
+        ...op, before: async () => {
+          await this.verify(run.gen, op)
+          const file = await check()
+          const credentials = await this.checkCredentials(run, op)
+          return () => {
+            credentials()
+            file()
+          }
+        }
+      }))
+    }, () => this.authorize(run, op), (action) => this.enqueue(run, action))
+    try {
+      await confirmation
+    } finally {
+      run.fileTickets.delete(ticket)
+    }
+  }
 
-      const token = await this.orca.secrets.get(tokenSecretKey(bindingId))
-      if (!token) {
-        this.setBotStatus(bindingId, { state: 'error', lastError: 'Missing Bot Token in secrets' })
+  cancelFile(ticket: string, caller: Caller): void {
+    for (const run of this.runs.values()) {
+      if (run.fileTickets.get(ticket) !== caller.panel) continue
+      run.fileTickets.delete(ticket)
+      run.outbox.cancel(ticket, caller.panel)
+    }
+  }
+
+  invalidate(code: Code = 'review_required'): void {
+    const gen = this.gen
+    this.gen = undefined
+    this.compatibility = 'review_required'
+    this.lastCode = code
+    this.cancelControls()
+    this.dropRuns()
+    gen?.cancel.abort()
+    this.changed()
+  }
+
+  dispose(): void {
+    this.dead = true
+    this.invalidate('stopped')
+  }
+
+  private current(): Generation {
+    if (!this.gen || this.dead) fail('review_required')
+    return this.gen
+  }
+
+  private operation(caller: Caller, gen?: Generation): Operation {
+    const control = this.control
+    const signals = [control.signal, caller.signal]
+    if (gen) signals.push(gen.cancel.signal)
+    const signal = AbortSignal.any(signals)
+    return { signal, guard: () => {
+      if (signal.aborted || this.dead || control !== this.control || (gen && this.gen !== gen)) fail('stopped')
+    } }
+  }
+
+  private runOperation(run: Run, mode?: AbortController, caller?: Caller, needsOwner = true): Operation {
+    const signals = [run.cancel.signal, run.gen.cancel.signal]
+    if (mode) signals.push(mode.signal)
+    if (caller) signals.push(caller.signal)
+    const signal = AbortSignal.any(signals)
+    return { signal, guard: () => {
+      if (signal.aborted || this.dead || this.gen !== run.gen || this.runs.get(run.binding.id) !== run ||
+        (needsOwner && run.state !== 'verified')) fail('stopped')
+    } }
+  }
+
+  private runFor(id: string, revision: string): Run {
+    const run = this.runs.get(id)
+    if (!run || run.revision !== revision) fail('stopped')
+    return run
+  }
+
+  private async verify(gen: Generation, op: Operation): Promise<void> {
+    op.guard()
+    try {
+      await this.deps.orca.verify(gen.authority, op.signal, op.guard)
+      op.guard()
+    } catch (error) {
+      if (!op.signal.aborted && codeOf(error, 'review_required') !== 'busy' && this.gen === gen) this.invalidate()
+      throw error
+    }
+  }
+
+  private async verifyTarget(binding: BindingSecret, gen: Generation, op: Operation): Promise<void> {
+    const { target } = binding
+    const checked = await this.deps.orca.resolve(target.bot, target.folder, target.agent, gen.authority, op.signal, op.guard)
+    op.guard()
+    if (checked.bot !== target.bot || checked.name !== target.name || checked.folder !== target.folder ||
+        checked.folderKey !== target.folderKey || checked.agent !== target.agent) fail('review_required')
+  }
+
+  private async authorize(run: Run, op: Operation): Promise<Guard> {
+    await this.verify(run.gen, op)
+    return this.checkCredentials(run, op)
+  }
+
+  private async checkCredentials(run: Run, op: Operation): Promise<Guard> {
+    op.guard()
+    const lease = this.store.lease()
+    let binding: BindingSecret
+    try {
+      binding = await this.store.read(run.binding.id, op.guard)
+    } catch (error) {
+      if (!op.signal.aborted) this.block(run, 'storage_failed')
+      throw error
+    }
+    op.guard()
+    lease()
+    if (JSON.stringify(binding) !== JSON.stringify(run.binding)) {
+      this.block(run, 'review_required')
+      fail('stopped')
+    }
+    return () => {
+      op.guard()
+      lease()
+    }
+  }
+
+  private delivery(run: Run, op: Operation): Operation & { before: () => Promise<Guard> } {
+    return { ...op, before: () => this.authorize(run, op) }
+  }
+
+  private async deliver<T>(run: Run, action: () => Promise<T>): Promise<T> {
+    try {
+      return await action()
+    } catch (error) {
+      const code = codeOf(error, 'transport_failed')
+      if (code === 'review_required' || code === 'poll_conflict' || code === 'proxy_conflict') this.block(run, code)
+      throw error
+    }
+  }
+
+  private async forwardText(run: Run, text: string, replyTo: number | undefined, op: Operation): Promise<void> {
+    outText(text, run.binding.token, run.nonces)
+    await this.deliver(run, () => this.deps.telegram.sendText(run.binding, text, replyTo, this.delivery(run, op)))
+  }
+
+  private issue<T>(map: Map<string, Ticket<T>>, value: T, gen: Generation, panel: string): string {
+    for (const [key, ticket] of map) {
+      if (ticket.expires <= this.now() || ticket.panel === panel) map.delete(key)
+    }
+    if (map.size >= 32) fail('busy')
+    const id = randomTicket()
+    map.set(id, { value, panel, gen, expires: this.now() + TICKET_MS })
+    return id
+  }
+
+  private consume<T>(map: Map<string, Ticket<T>>, id: string, gen: Generation, panel: string): T {
+    const ticket = map.get(id)
+    if (!ticket || ticket.panel !== panel || ticket.gen !== gen) fail('expired')
+    map.delete(id)
+    if (ticket.expires <= this.now()) fail('expired')
+    return ticket.value
+  }
+
+  private cancelControls(): void {
+    const previous = this.control
+    this.control = new AbortController()
+    this.selection.clear()
+    this.reviews.clear()
+    this.checking = undefined
+    previous.abort()
+  }
+
+  private async admit(binding: BindingSecret, gen: Generation, control: Operation): Promise<void> {
+    control.guard()
+    if (this.runs.has(binding.id)) fail('busy')
+    const run: Run = {
+      binding, gen, state: 'verifying', revision: randomTicket(),
+      cancel: new AbortController(), syncCancel: new AbortController(), fileCancel: new AbortController(),
+      sync: false, mirror: false, upload: false, baseline: null,
+      outbox: new Outbox(gen.authority.home, gen.authority.uid, this.now), fileTickets: new Map(),
+      floor: 0, timeHigh: 0, messageHigh: 0, lastPoll: this.clock(), nonces: new Set(),
+      working: false, queue: [], chatWindow: 'normal', lastCode: null
+    }
+    this.runs.set(binding.id, run)
+    this.failures.delete(binding.id)
+    this.changed()
+    const active = this.runOperation(run, undefined, undefined, false)
+    const op: Operation = { signal: AbortSignal.any([active.signal, control.signal]), guard: () => {
+      active.guard()
+      control.guard()
+    } }
+    try {
+      await this.verifyTarget(binding, gen, op)
+      await this.verify(gen, op)
+      const authority = this.delivery(run, op)
+      if (await this.deliver(run, () => this.deps.telegram.getMe(binding.token, authority)) !== binding.tgBotId) {
+        fail('review_required')
+      }
+      op.guard()
+      await this.deliver(run, () => this.deps.telegram.assertNoWebhook(binding.token, authority))
+      const current = await this.checkCredentials(run, op)
+      current()
+      op.guard()
+      run.state = 'draining'
+      this.changed()
+      run.polling = this.poll(run, active).catch((error: unknown) => this.block(run, codeOf(error, 'transport_failed')))
+    } catch (error) {
+      this.block(run, codeOf(error, 'review_required'))
+      throw error
+    }
+  }
+
+  private async poll(run: Run, op: Operation): Promise<void> {
+    let seed: UpdatePage | undefined
+    const started = this.clock()
+    const checkBudget = (clock: Clock) => {
+      if (this.elapsed(started, clock) >= 60000) fail('backlog_limit')
+    }
+    for (let i = 0; i < 30; i++) {
+      op.guard()
+      const page = await this.pollPage(run, op, 0, 100, checkBudget)
+      op.guard()
+      this.checkClock(run, page.date, checkBudget)
+      if (!page.updates.length) {
+        seed = page
         break
       }
-
+      const ids = this.batch(page, run.offset)
+      const current = await this.checkCredentials(run, op)
+      current()
+      this.checkClock(run, page.date, checkBudget)
+      for (const id of ids.keys()) run.offset = Math.max(run.offset ?? 0, id + 1)
+    }
+    if (!seed) fail('backlog_limit')
+    run.floor = seed.date
+    await this.wait(1000, op.signal)
+    op.guard()
+    const current = await this.checkCredentials(run, op)
+    current()
+    this.checkPollGap(run, checkBudget)
+    run.state = 'listening'
+    this.changed()
+    let errors = 0
+    while (!op.signal.aborted) {
+      op.guard()
+      this.checkPollGap(run)
+      const capacity = MAX_PENDING - run.queue.length
+      if (capacity <= 0) {
+        await this.wait(150, op.signal)
+        continue
+      }
       try {
-        if (!binding.telegramBotId) {
-          const me = await this.telegram.getMe(token, signal)
-          binding.telegramBotId = me.id
-          binding.telegramUsername = me.username ?? null
-          binding.telegramFirstName = me.first_name ?? null
-          await this.saveBindings()
+        const page = await this.pollPage(run, op, 25, Math.min(20, capacity))
+        op.guard()
+        this.checkClock(run, page.date)
+        const ids = this.batch(page, run.offset)
+        errors = 0
+        if (ids.size) {
+          const current = await this.checkCredentials(run, op)
+          current()
+          this.checkClock(run, page.date)
         }
-        if (!commandsRegistered) {
-          commandsRegistered = true
-          void this.registerBotCommands(token)
-        }
-
-        if (this.statuses[bindingId]?.state !== 'polling') {
-          this.setBotStatus(bindingId, { state: 'polling', lastError: undefined, lastPollAt: Date.now() })
-          await this.updateStatusBar()
-        }
-
-        const updates = await this.telegram.getUpdates(
-          token,
-          {
-            offset: binding.lastUpdateOffset > 0 ? binding.lastUpdateOffset : undefined,
-            timeout: this.settings.pollTimeoutSec,
-            allowedUpdates: ['message', 'callback_query']
-          },
-          signal
-        )
-
-        backoffMs = 2000
-        const currentStatus = this.statuses[bindingId] ?? { bindingId, state: 'polling', inFlightCount: 0 }
-        this.statuses[bindingId] = {
-          bindingId,
-          state: 'polling',
-          lastPollAt: Date.now(),
-          inFlightCount: currentStatus.inFlightCount
-        }
-
-        if (updates.length > 0) {
-          let maxOffset = binding.lastUpdateOffset
-          for (const upd of updates) {
-            if (upd.update_id + 1 > maxOffset) {
-              maxOffset = upd.update_id + 1
-            }
+        for (const id of [...ids.keys()].sort((a, b) => a - b)) {
+          op.guard()
+          const accepted = acceptUpdate(ids.get(id), run.binding.ownerId, run.floor, page.date)
+          if (!accepted || accepted.messageId <= run.messageHigh) {
+            run.offset = id + 1
+            continue
           }
-          binding.lastUpdateOffset = maxOffset
-          await this.saveBindings()
-
-          for (const upd of updates) {
-            void this.processUpdate(bindingId, upd)
-          }
-        }
-      } catch (err) {
-        if (signal.aborted || this.disposed) break
-        const msg = err instanceof Error ? err.message : String(err)
-        const retryAfter = (err as { retryAfterSec?: number })?.retryAfterSec
-        this.setBotStatus(bindingId, { state: 'error', lastError: msg })
-        this.orca.log(`[telegram-bridge] Poll error (${binding.orcaBotName}): ${msg}`)
-        await this.updateStatusBar()
-
-        const waitMs = retryAfter ? retryAfter * 1000 : backoffMs
-        backoffMs = Math.min(30_000, backoffMs * 2)
-        await sleepAbortable(waitMs, signal)
-      }
-    }
-
-    if (this.statuses[bindingId] && !this.disposed) {
-      this.statuses[bindingId] = { ...this.statuses[bindingId], state: 'stopped' }
-    }
-  }
-
-  private setBotStatus(bindingId: string, patch: Partial<BotRuntimeStatus>): void {
-    const prev = this.statuses[bindingId] ?? { bindingId, state: 'stopped', inFlightCount: 0 }
-    const next: BotRuntimeStatus = { ...prev, ...patch }
-    if (next.lastError === undefined) delete next.lastError
-    if (next.lastPollAt === undefined) delete next.lastPollAt
-    this.statuses[bindingId] = next
-    this.broadcastState()
-  }
-
-  private async registerBotCommands(token: string): Promise<void> {
-    try {
-      const ws = getWorkerStrings(this.getLocale())
-      await this.telegram.setMyCommands(token, ws.commands)
-    } catch {
-      // non-fatal
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Incoming Telegram Update Processing (Public helper also used by tests)
-  // ---------------------------------------------------------------------------
-
-  async processUpdate(bindingId: string, update: TelegramUpdate): Promise<void> {
-    const binding = this.bindings.find((b) => b.id === bindingId)
-    if (!binding || !binding.enabled) return
-
-    if (update.callback_query) {
-      await this.handleCallbackQuery(binding, update.callback_query)
-      return
-    }
-
-    const message = update.message
-    if (!message) return
-
-    // Update group membership even on join/leave service messages
-    if (message.chat.type === 'group' || message.chat.type === 'supergroup') {
-      await this.ensureGroupMembership(message, binding)
-    }
-
-    // Never process messages authored by bots (Telegram normally hides them, extra safety)
-    if (message.from?.is_bot) return
-
-    const text = (message.text ?? message.caption ?? '').trim()
-    const hasMedia = Boolean(message.photo?.length || message.document)
-    if (!text && !hasMedia) return
-
-    // Check pairing & informational commands first
-    if (text.startsWith('/')) {
-      const handledAuthCmd = await this.maybeHandlePublicCommand(binding, message, text)
-      if (handledAuthCmd) return
-    }
-
-    // Access control check
-    const userId = message.from?.id
-    if (!userId || !this.isUserAuthorized(userId, message.chat.id, message.chat.type)) {
-      if (message.chat.type === 'private') {
-        const ws = getWorkerStrings(this.getLocale())
-        await this.replyWithToken(
-          binding,
-          message.chat.id,
-          ws.unauthorizedDm(String(userId ?? 'unknown')),
-          message.message_id,
-          message.message_thread_id
-        )
-      }
-      return
-    }
-
-    if (message.chat.type === 'private') {
-      await this.handlePrivateMessage(binding, message, text)
-    } else if (message.chat.type === 'group' || message.chat.type === 'supergroup') {
-      await this.handleGroupMessage(binding, message, text)
-    }
-  }
-
-  private isUserAuthorized(userId: number, chatId: number, chatType: TelegramMessage['chat']['type']): boolean {
-    if (this.access.allowedUserIds.length === 0) return false
-    if (!this.access.allowedUserIds.includes(userId)) return false
-    if (
-      (chatType === 'group' || chatType === 'supergroup') &&
-      this.access.allowedGroupIds.length > 0 &&
-      !this.access.allowedGroupIds.includes(chatId)
-    ) {
-      return false
-    }
-    return true
-  }
-
-  private async maybeHandlePublicCommand(
-    binding: BotBinding,
-    message: TelegramMessage,
-    text: string
-  ): Promise<boolean> {
-    const parts = text.split(/\s+/)
-    const cmdRaw = parts[0].toLowerCase()
-    const [cmdBase, cmdTarget] = cmdRaw.split('@')
-
-    // In groups, ignore commands explicitly targeted at another bot
-    if (
-      cmdTarget &&
-      binding.telegramUsername &&
-      cmdTarget !== binding.telegramUsername.toLowerCase()
-    ) {
-      return false
-    }
-
-    const userId = message.from?.id
-
-    if (cmdBase === '/id') {
-      if (message.chat.type !== 'private' && !this.deduplicator.claim(message.chat.id, message.message_id)) {
-        return true
-      }
-      await this.replyWithToken(
-        binding,
-        message.chat.id,
-        `User ID: ${userId ?? 'unknown'}\nChat ID: ${message.chat.id}\nChat Type: ${message.chat.type}`,
-        message.message_id,
-        message.message_thread_id
-      )
-      return true
-    }
-
-    if (cmdBase === '/pair') {
-      const ws = getWorkerStrings(this.getLocale())
-      const code = (parts[1] ?? '').trim()
-      if (!code || !this.access.pairingCode || code !== this.access.pairingCode) {
-        await this.replyWithToken(
-          binding,
-          message.chat.id,
-          ws.pairInvalid,
-          message.message_id,
-          message.message_thread_id
-        )
-        return true
-      }
-      if (userId && !this.access.allowedUserIds.includes(userId)) {
-        this.access.allowedUserIds = [...this.access.allowedUserIds, userId]
-      }
-      this.access.pairingCode = null
-      await this.saveAccess()
-
-      if (message.chat.type === 'private' && !binding.dmTelegramChatId) {
-        binding.dmTelegramChatId = message.chat.id
-        await this.saveBindings()
-      }
-
-      const senderLabel = formatSenderName(message)
-      await this.recordActivity({
-        direction: 'system',
-        botName: binding.orcaBotName,
-        chatLabel: senderLabel,
-        summary: `Authorized Telegram user ${userId}`,
-        status: 'ok'
-      })
-      try {
-        await this.orca.host.call('notifications.show', {
-          title: ws.pairSuccessTitle,
-          body: ws.pairSuccessBody(senderLabel, userId)
-        })
-      } catch {
-        // ignore notification errors
-      }
-      this.broadcastState()
-      await this.replyWithToken(
-        binding,
-        message.chat.id,
-        ws.pairSuccessReply(senderLabel, userId, binding.orcaBotName),
-        message.message_id,
-        message.message_thread_id
-      )
-      return true
-    }
-
-    if (cmdBase === '/start') {
-      if (message.chat.type !== 'private') return false
-      const ws = getWorkerStrings(this.getLocale())
-      const authorized = userId ? this.isUserAuthorized(userId, message.chat.id, 'private') : false
-      if (authorized && binding.dmTelegramChatId !== message.chat.id) {
-        binding.dmTelegramChatId = message.chat.id
-        await this.saveBindings()
-        this.broadcastState()
-      }
-      const statusLine = authorized
-        ? ws.startAuthorized(binding.orcaBotName, binding.orcaAgent, binding.mirrorOrcaToTelegram)
-        : ws.startUnauthorized(String(userId ?? 'unknown'))
-      const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-      if (token) {
-        await this.telegram.sendMessage(token, {
-          chatId: message.chat.id,
-          text: statusLine,
-          replyToMessageId: message.message_id,
-          messageThreadId: message.message_thread_id,
-          replyMarkup: authorized
-            ? { inline_keyboard: [[{ text: ws.menuBtnOpen, callback_data: 'm:main' }]] }
-            : undefined
-        }).catch(() => {})
-      }
-      return true
-    }
-
-    if (cmdBase === '/help') {
-      if (message.chat.type !== 'private' && !this.deduplicator.claim(message.chat.id, message.message_id)) {
-        return true
-      }
-      const ws = getWorkerStrings(this.getLocale())
-      const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-      if (token) {
-        await this.telegram.sendMessage(token, {
-          chatId: message.chat.id,
-          text: ws.helpText(binding.orcaBotName),
-          replyToMessageId: message.message_id,
-          messageThreadId: message.message_thread_id,
-          replyMarkup: { inline_keyboard: [[{ text: ws.menuBtnOpen, callback_data: 'm:main' }]] }
-        }).catch(() => {})
-      }
-      return true
-    }
-
-    return false
-  }
-
-  // ---------------------------------------------------------------------------
-  // Private DM Flow (1-on-1 Bidirectional Chat)
-  // ---------------------------------------------------------------------------
-
-  private async handlePrivateMessage(
-    binding: BotBinding,
-    message: TelegramMessage,
-    text: string
-  ): Promise<void> {
-    // Remember the owner's DM chat ID so Orca -> Telegram sync knows where to deliver
-    if (binding.dmTelegramChatId !== message.chat.id) {
-      binding.dmTelegramChatId = message.chat.id
-      await this.saveBindings()
-      this.broadcastState()
-    }
-
-    // Handle authorized DM slash commands
-    if (text.startsWith('/')) {
-      const ws = getWorkerStrings(this.getLocale())
-      const parts = text.split(/\s+/)
-      const cmd = parts[0].split('@')[0].toLowerCase()
-      if (cmd === '/menu') {
-        await this.sendMainMenu(binding, message.chat.id, 'private', message.message_id, message.message_thread_id)
-        return
-      }
-      if (cmd === '/status') {
-        const target = await this.resolveTargetChatId(binding, message.chat.id)
-        await this.replyWithToken(
-          binding,
-          message.chat.id,
-          ws.dmStatus(
-            binding.orcaBotName,
-            binding.orcaAgent,
-            binding.chatTargetMode === 'home',
-            target,
-            binding.mirrorOrcaToTelegram
-          ),
-          message.message_id
-        )
-        return
-      }
-      if (cmd === '/sync') {
-        const arg = (parts[1] ?? '').toLowerCase()
-        if (arg === 'on' || arg === 'off') {
-          binding.mirrorOrcaToTelegram = arg === 'on'
-          await this.saveBindings()
-          this.broadcastState()
-          await this.replyWithToken(
-            binding,
-            message.chat.id,
-            ws.syncToggled(binding.mirrorOrcaToTelegram),
-            message.message_id
-          )
-          return
-        }
-      }
-      if (cmd === '/chats' || cmd === '/sessions') {
-        await this.sendChatPicker(binding, message.chat.id, 0, message.message_id, message.message_thread_id)
-        return
-      }
-      if (cmd === '/use' || cmd === '/switch') {
-        const query = text.slice(parts[0].length).trim()
-        await this.handleUseChatCommand(binding, message.chat.id, query, message.message_id, message.message_thread_id)
-        return
-      }
-      if (cmd === '/new') {
-        await this.applyChatSwitch(binding, message.chat.id, { mode: 'new' })
-        await this.replyWithToken(binding, message.chat.id, ws.switchedToNew, message.message_id)
-        return
-      }
-      if (cmd === '/home') {
-        await this.applyChatSwitch(binding, message.chat.id, { mode: 'home' })
-        await this.replyWithToken(
-          binding,
-          message.chat.id,
-          ws.switchedToHome(binding.orcaBotName),
-          message.message_id
-        )
-        return
-      }
-    }
-
-    const attachmentPaths = await this.downloadAttachments(binding, message)
-    const prompt = buildDmPrompt({
-      senderName: formatSenderName(message),
-      text,
-      replyToText: message.reply_to_message?.text ?? message.reply_to_message?.caption,
-      attachmentPaths
-    })
-
-    await this.enqueueForBot(binding.id, async () => {
-      const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-      if (!token) return
-
-      this.adjustInFlight(binding.id, 1)
-      const stopTyping = this.startTypingLoop(token, message.chat.id, message.message_thread_id)
-      try {
-        const reply = await this.sendPromptToOrcaBot({
-          binding,
-          telegramChatId: message.chat.id,
-          subject: `Telegram DM (${formatSenderName(message)})`,
-          prompt
-        })
-
-        const ws = getWorkerStrings(this.getLocale())
-        const trimmedReply = reply.replyText.trim()
-        if (/^NO_REPLY$/i.test(trimmedReply)) {
-          return
-        }
-        const finalText = trimmedReply || ws.emptyReplyFallback
-        await this.sendReplyWithAttachments(
-          token,
-          message.chat.id,
-          finalText,
-          message.message_id,
-          message.message_thread_id
-        )
-
-        await this.recordActivity({
-          direction: 'tg->orca',
-          botName: binding.orcaBotName,
-          chatLabel: `DM · ${formatSenderName(message)}`,
-          summary: (text || '[Attachment]').slice(0, 80),
-          status: 'ok'
-        })
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        const ws = getWorkerStrings(this.getLocale())
-        this.orca.log(`[telegram-bridge] DM error (${binding.orcaBotName}): ${msg}`)
-        await this.replyWithToken(
-          binding,
-          message.chat.id,
-          ws.dmForwardError(binding.orcaBotName, msg),
-          message.message_id,
-          message.message_thread_id
-        )
-        await this.recordActivity({
-          direction: 'tg->orca',
-          botName: binding.orcaBotName,
-          chatLabel: `DM · ${formatSenderName(message)}`,
-          summary: `Error: ${msg.slice(0, 80)}`,
-          status: 'error'
-        })
-      } finally {
-        stopTyping()
-        this.adjustInFlight(binding.id, -1)
-      }
-    })
-  }
-
-  // ---------------------------------------------------------------------------
-  // Multi-Bot Group Chat Flow
-  // ---------------------------------------------------------------------------
-
-  private async ensureGroupMembership(message: TelegramMessage, receiverBinding: BotBinding): Promise<GroupConfig> {
-    const chatId = message.chat.id
-    let group = this.groups.find((g) => g.chatId === chatId)
-    let changed = false
-
-    if (!group) {
-      group = {
-        chatId,
-        title: message.chat.title || `Group ${chatId}`,
-        type: message.chat.type === 'group' ? 'group' : 'supergroup',
-        enabled: true,
-        mode: this.settings.defaultGroupMode,
-        leadBindingId: null,
-        memberBindingIds: [receiverBinding.id],
-        allowBotToBotMentions: true,
-        maxBotHops: this.settings.maxBotHops,
-        mirrorOrcaToTelegram: false,
-        lastActiveAt: Date.now()
-      }
-      this.groups = [...this.groups, group]
-      changed = true
-    } else {
-      if (message.chat.title && group.title !== message.chat.title) {
-        group.title = message.chat.title
-        changed = true
-      }
-      if (!group.memberBindingIds.includes(receiverBinding.id)) {
-        group.memberBindingIds = [...group.memberBindingIds, receiverBinding.id]
-        changed = true
-      }
-      group.lastActiveAt = Date.now()
-    }
-
-    // Track bots joining/leaving the group
-    if (message.new_chat_members) {
-      for (const m of message.new_chat_members) {
-        const match = this.bindings.find((b) => b.telegramBotId === m.id)
-        if (match && !group.memberBindingIds.includes(match.id)) {
-          group.memberBindingIds = [...group.memberBindingIds, match.id]
-          changed = true
-        }
-      }
-    }
-    if (message.left_chat_member) {
-      const match = this.bindings.find((b) => b.telegramBotId === message.left_chat_member?.id)
-      if (match && group.memberBindingIds.includes(match.id)) {
-        group.memberBindingIds = group.memberBindingIds.filter((id) => id !== match.id)
-        changed = true
-      }
-    }
-
-    if (changed) {
-      await this.saveGroups()
-      this.broadcastState()
-    }
-    return group
-  }
-
-  private cancelGroupTurn(chatId: number): void {
-    const prev = this.groupTurnControllers.get(chatId)
-    if (prev) {
-      prev.abort(new Error('Group turn cancelled'))
-      this.groupTurnControllers.delete(chatId)
-    }
-  }
-
-  private async handleGroupMessage(
-    receiverBinding: BotBinding,
-    message: TelegramMessage,
-    text: string
-  ): Promise<void> {
-    const group = await this.ensureGroupMembership(message, receiverBinding)
-
-    // Deduplicate across all bound bots sitting in the same Telegram group!
-    if (!this.deduplicator.claim(message.chat.id, message.message_id)) {
-      return
-    }
-
-    // Handle group management slash commands
-    if (text.startsWith('/')) {
-      const handled = await this.maybeHandleGroupCommand(group, receiverBinding, message, text)
-      if (handled) return
-    }
-
-    const senderName = formatSenderName(message)
-    const attachmentPaths = await this.downloadAttachments(receiverBinding, message)
-
-    // Append human message to shared group transcript
-    await this.appendGroupTranscript({
-      id: makeId('msg'),
-      chatId: group.chatId,
-      senderType: 'human',
-      senderName,
-      senderUsername: message.from?.username,
-      text: text || `[附件: ${attachmentPaths.map((p) => path.basename(p)).join(', ')}]`,
-      messageId: message.message_id,
-      timestamp: Date.now()
-    })
-
-    const route = resolveGroupHumanTargets({
-      message,
-      text,
-      group,
-      bindings: this.bindings
-    })
-
-    if (route.targets.length === 0) {
-      return
-    }
-
-    // Fresh turn controller for this human message (allows `/stop` to halt bot-to-bot chains)
-    const turnCtrl = new AbortController()
-    this.groupTurnControllers.set(group.chatId, turnCtrl)
-
-    await this.recordActivity({
-      direction: 'group',
-      botName: route.targets.map((b) => b.orcaBotName).join(', '),
-      chatLabel: group.title,
-      summary: `[${route.reason}] ${(text || '[附件]').slice(0, 70)}`,
-      status: 'pending'
-    })
-
-    // Dispatch to all resolved target bots concurrently (each bot's own chat queue serializes per-bot sends)
-    await Promise.all(
-      route.targets.map((targetBinding) =>
-        this.executeGroupBotTurn({
-          group,
-          targetBinding,
-          triggerSenderName: senderName,
-          triggerText: text,
-          replyToMessageId: message.message_id,
-          messageThreadId: message.message_thread_id,
-          attachmentPaths,
-          isBotHandoff: false,
-          hop: 0,
-          turnSignal: turnCtrl.signal
-        })
-      )
-    )
-  }
-
-  private async maybeHandleGroupCommand(
-    group: GroupConfig,
-    responder: BotBinding,
-    message: TelegramMessage,
-    text: string
-  ): Promise<boolean> {
-    const ws = getWorkerStrings(this.getLocale())
-    const parts = text.split(/\s+/)
-    const cmd = parts[0].split('@')[0].toLowerCase()
-
-    if (cmd === '/menu') {
-      const targetBot = this.resolveCommandTargetBot(parts[0], responder) ?? responder
-      await this.sendMainMenu(targetBot, group.chatId, group.type, message.message_id, message.message_thread_id)
-      return true
-    }
-
-    if (cmd === '/bots') {
-      const members = this.bindings.filter(
-        (b) => b.enabled && (group.memberBindingIds.length === 0 || group.memberBindingIds.includes(b.id))
-      )
-      const lines = [
-        ws.groupBotsHeader(group.title, members.length),
-        ...members.map((b) => {
-          const handle = b.telegramUsername ? `@${b.telegramUsername}` : '(no username)'
-          const leadTag = group.leadBindingId === b.id ? ws.groupLeadStar : ''
-          return `• ${b.orcaBotName} (${handle}) [${b.orcaAgent}]${leadTag}`
-        }),
-        '',
-        ws.groupBotsFooter(group.mode, group.allowBotToBotMentions, group.maxBotHops)
-      ]
-      await this.replyWithToken(responder, group.chatId, lines.join('\n'), message.message_id, message.message_thread_id)
-      return true
-    }
-
-    if (cmd === '/mode') {
-      const arg = (parts[1] ?? '').toLowerCase()
-      if (arg === 'mention' || arg === 'lead' || arg === 'broadcast') {
-        group.mode = arg
-        await this.saveGroups()
-        this.broadcastState()
-        await this.replyWithToken(
-          responder,
-          group.chatId,
-          ws.groupModeUpdated(arg),
-          message.message_id,
-          message.message_thread_id
-        )
-        return true
-      }
-      await this.replyWithToken(
-        responder,
-        group.chatId,
-        ws.groupModeUsage(group.mode),
-        message.message_id,
-        message.message_thread_id
-      )
-      return true
-    }
-
-    if (cmd === '/lead') {
-      const arg = (parts[1] ?? '').trim().replace(/^@/, '').toLowerCase()
-      if (!arg || arg === 'none' || arg === 'clear') {
-        group.leadBindingId = null
-        await this.saveGroups()
-        this.broadcastState()
-        await this.replyWithToken(
-          responder,
-          group.chatId,
-          ws.groupLeadCleared,
-          message.message_id,
-          message.message_thread_id
-        )
-        return true
-      }
-      const match = this.bindings.find(
-        (b) =>
-          b.telegramUsername?.toLowerCase() === arg || b.orcaBotName.toLowerCase() === arg
-      )
-      if (!match) {
-        await this.replyWithToken(
-          responder,
-          group.chatId,
-          ws.groupLeadNotFound(arg),
-          message.message_id,
-          message.message_thread_id
-        )
-        return true
-      }
-      group.leadBindingId = match.id
-      if (group.mode === 'mention') group.mode = 'lead'
-      await this.saveGroups()
-      this.broadcastState()
-      await this.replyWithToken(
-        responder,
-        group.chatId,
-        ws.groupLeadUpdated(match.orcaBotName, group.mode),
-        message.message_id,
-        message.message_thread_id
-      )
-      return true
-    }
-
-    if (cmd === '/stop') {
-      this.cancelGroupTurn(group.chatId)
-      await this.replyWithToken(
-        responder,
-        group.chatId,
-        ws.groupStopped,
-        message.message_id,
-        message.message_thread_id
-      )
-      return true
-    }
-
-    if (cmd === '/chats' || cmd === '/sessions') {
-      const targetBot = this.resolveCommandTargetBot(parts[0], responder)
-      if (!targetBot) return true
-      await this.sendChatPicker(targetBot, group.chatId, 0, message.message_id, message.message_thread_id)
-      return true
-    }
-
-    if (cmd === '/use' || cmd === '/switch') {
-      const targetBot = this.resolveCommandTargetBot(parts[0], responder)
-      if (!targetBot) return true
-      const query = text.slice(parts[0].length).trim()
-      await this.handleUseChatCommand(targetBot, group.chatId, query, message.message_id, message.message_thread_id)
-      return true
-    }
-
-    if (cmd === '/status') {
-      const lead = this.bindings.find((b) => b.id === group.leadBindingId)
-      await this.replyWithToken(
-        responder,
-        group.chatId,
-        ws.groupStatus(
-          group.title,
-          group.chatId,
-          group.mode,
-          lead ? lead.orcaBotName : null,
-          group.memberBindingIds.length,
-          group.allowBotToBotMentions,
-          group.maxBotHops
-        ),
-        message.message_id,
-        message.message_thread_id
-      )
-      return true
-    }
-
-    return false
-  }
-
-  private async executeGroupBotTurn(params: {
-    group: GroupConfig
-    targetBinding: BotBinding
-    triggerSenderName: string
-    triggerText: string
-    replyToMessageId?: number
-    messageThreadId?: number
-    attachmentPaths?: string[]
-    isBotHandoff: boolean
-    hop: number
-    turnSignal: AbortSignal
-  }): Promise<void> {
-    if (params.turnSignal.aborted || this.disposed) return
-
-    const { group, targetBinding } = params
-    const token = await this.orca.secrets.get(tokenSecretKey(targetBinding.id))
-    if (!token) return
-
-    let replyText = ''
-    let sentMessageId: number | undefined
-
-    await this.enqueueForBot(targetBinding.id, async () => {
-      if (params.turnSignal.aborted || this.disposed) return
-
-      this.adjustInFlight(targetBinding.id, 1)
-      const stopTyping = this.startTypingLoop(token, group.chatId, params.messageThreadId)
-      try {
-        const transcript = this.transcripts[String(group.chatId)] ?? []
-        const prompt = buildGroupPrompt({
-          group,
-          targetBinding,
-          allBindings: this.bindings,
-          transcript,
-          triggerSenderName: params.triggerSenderName,
-          triggerText: params.triggerText,
-          attachmentPaths: params.attachmentPaths,
-          isBotHandoff: params.isBotHandoff,
-          hop: params.hop
-        })
-
-        const result = await this.sendPromptToOrcaBot({
-          binding: targetBinding,
-          telegramChatId: group.chatId,
-          subject: `TG Group: ${group.title}`,
-          prompt,
-          signal: params.turnSignal
-        })
-
-        if (params.turnSignal.aborted) return
-        replyText = result.replyText.trim()
-        if (!replyText || /^NO_REPLY$/i.test(replyText)) {
-          replyText = ''
-          return
-        }
-
-        const sent = await this.sendReplyWithAttachments(
-          token,
-          group.chatId,
-          replyText,
-          params.replyToMessageId,
-          params.messageThreadId
-        )
-        sentMessageId = sent[0]?.message_id
-
-        // Record this bot's reply in the shared group transcript so OTHER bots see it!
-        await this.appendGroupTranscript({
-          id: makeId('msg'),
-          chatId: group.chatId,
-          senderType: 'bot',
-          senderName: targetBinding.orcaBotName,
-          senderUsername: targetBinding.telegramUsername ?? undefined,
-          bindingId: targetBinding.id,
-          text: replyText,
-          messageId: sentMessageId,
-          timestamp: Date.now()
-        })
-
-        await this.recordActivity({
-          direction: 'group',
-          botName: targetBinding.orcaBotName,
-          chatLabel: group.title,
-          summary: replyText.slice(0, 80),
-          status: 'ok'
-        })
-      } catch (err) {
-        if (params.turnSignal.aborted) return
-        const msg = err instanceof Error ? err.message : String(err)
-        this.orca.log(`[telegram-bridge] Group turn error (${targetBinding.orcaBotName}): ${msg}`)
-        const ws = getWorkerStrings(this.getLocale())
-        await this.replyWithToken(
-          targetBinding,
-          group.chatId,
-          ws.groupTurnError(targetBinding.orcaBotName, msg),
-          params.replyToMessageId,
-          params.messageThreadId
-        )
-        await this.recordActivity({
-          direction: 'group',
-          botName: targetBinding.orcaBotName,
-          chatLabel: group.title,
-          summary: `Error: ${msg.slice(0, 80)}`,
-          status: 'error'
-        })
-      } finally {
-        stopTyping()
-        this.adjustInFlight(targetBinding.id, -1)
-      }
-    })
-
-    // Check for Bot-to-Bot @mention handoffs via local Group Bus!
-    if (!replyText || params.turnSignal.aborted || this.disposed) return
-
-    const latestGroup = this.groups.find((g) => g.chatId === group.chatId) ?? group
-    const handoffTargets = resolveBotHandoffTargets({
-      replyText,
-      senderBindingId: targetBinding.id,
-      group: latestGroup,
-      bindings: this.bindings,
-      currentHop: params.hop
-    })
-
-    if (handoffTargets.length > 0) {
-      await Promise.all(
-        handoffTargets.map((nextBot) =>
-          this.executeGroupBotTurn({
-            group: latestGroup,
-            targetBinding: nextBot,
-            triggerSenderName: targetBinding.telegramUsername
-              ? `${targetBinding.orcaBotName} (@${targetBinding.telegramUsername})`
-              : targetBinding.orcaBotName,
-            triggerText: replyText,
-            replyToMessageId: sentMessageId,
-            messageThreadId: params.messageThreadId,
-            isBotHandoff: true,
-            hop: params.hop + 1,
-            turnSignal: params.turnSignal
+          if (run.queue.length >= MAX_PENDING) break
+          run.offset = id + 1
+          run.messageHigh = accepted.messageId
+          run.state = 'verified'
+          const work = this.runOperation(run)
+          void this.enqueue(run, () => this.dispatchText(run, accepted, work)).catch((error: unknown) => {
+            if (this.runs.get(run.binding.id) !== run) return
+            run.lastCode = codeOf(error, 'unproven')
+            this.changed()
           })
-        )
-      )
+        }
+      } catch (error) {
+        op.guard()
+        const code = codeOf(error, 'transport_failed')
+        if (code === 'poll_conflict' || code === 'review_required' || code === 'proxy_conflict' || ++errors >= 5) throw error
+        await this.wait(Math.min(30000, 1000 * 2 ** (errors - 1)), op.signal)
+      }
     }
   }
 
-  private async appendGroupTranscript(entry: GroupTranscriptEntry): Promise<void> {
-    const key = String(entry.chatId)
-    const list = this.transcripts[key] ?? []
-    this.transcripts[key] = [...list, entry].slice(-MAX_TRANSCRIPT_PER_GROUP)
-    await this.saveTranscripts()
-  }
-
-  // ---------------------------------------------------------------------------
-  // Bidirectional Orca -> Telegram Real-time Sync
-  // ---------------------------------------------------------------------------
-
-  async onAgentStatusChanged(payload: { state?: string; sessionId?: string }): Promise<void> {
-    if (!this.running || this.disposed) return
-    if (payload.state !== 'done') return
-    await this.syncAllOrcaChats()
-  }
-
-  async syncAllOrcaChats(): Promise<{ forwardedCount: number }> {
-    let forwardedCount = 0
-    for (const binding of this.bindings) {
-      if (!binding.enabled || !binding.hasToken || !binding.mirrorOrcaToTelegram) continue
-      if (!binding.dmTelegramChatId) continue
-      forwardedCount += await this.syncSingleBinding(binding)
+  private batch(page: UpdatePage, offset = 0): Map<number, unknown> {
+    const ids = new Map<number, unknown>()
+    for (const value of page.updates) {
+      const id = updateId(record(value)?.update_id)
+      if (id === null) fail('transport_failed')
+      if (id < offset) continue
+      if (!ids.has(id)) ids.set(id, value)
+      else if (JSON.stringify(ids.get(id)) !== JSON.stringify(value)) ids.set(id, null)
     }
-    return { forwardedCount }
+    return ids
   }
 
-  private async syncSingleBinding(binding: BotBinding): Promise<number> {
-    if (this.syncInFlight.has(binding.id) || this.tgTurnActive.has(binding.id)) return 0
-    if ((this.statuses[binding.id]?.inFlightCount ?? 0) > 0) return 0
-    this.syncInFlight.add(binding.id)
-
-    try {
-      const chatId = await this.resolveTargetChatId(binding, binding.dmTelegramChatId ?? undefined)
-      if (!chatId || !binding.dmTelegramChatId) return 0
-
-      const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-      if (!token) return 0
-
-      const snap = await this.orcaCli.readSession(chatId, 20)
-      if (snap.state === 'working') return 0
-
-      const prevWatermark = this.watermarks[binding.id] ?? null
-      const diff = computeUnsyncedOrcaMessages({
-        chatId,
-        entries: snap.entries,
-        watermark: prevWatermark,
-        echoSuppressor: this.echoSuppressor,
-        mirrorUserFromOrca: this.settings.mirrorUserFromOrca
-      })
-
-      this.watermarks[binding.id] = diff.nextWatermark
-      await this.saveWatermarks()
-
-      if (diff.toForward.length === 0) return 0
-
-      let sentCount = 0
-      for (const msg of diff.toForward) {
-        if (msg.role === 'user') {
-          await this.telegram.sendMessage(token, {
-            chatId: binding.dmTelegramChatId,
-            text: `💻 [Orca]:\n${msg.text}`
-          })
-          sentCount++
-        } else {
-          await this.sendReplyWithAttachments(token, binding.dmTelegramChatId, msg.text)
-          sentCount++
+  private async pollPage(run: Run, op: Operation, timeout: 0 | 25, limit: number, budget?: (clock: Clock) => void): Promise<UpdatePage> {
+    this.checkPollGap(run, budget)
+    return this.deliver(run, () => this.deps.telegram.poll(run.binding.token, { offset: run.offset, timeout, limit }, {
+      ...op, before: async () => {
+        const credentials = await this.authorize(run, op)
+        return () => {
+          credentials()
+          this.checkPollGap(run, budget)
         }
       }
+    }))
+  }
 
-      if (sentCount > 0) {
-        await this.recordActivity({
-          direction: 'orca->tg',
-          botName: binding.orcaBotName,
-          chatLabel: binding.telegramUsername ? `@${binding.telegramUsername} DM` : `Chat ${binding.dmTelegramChatId}`,
-          summary: `Synced ${sentCount} message(s) from Orca to Telegram`,
-          status: 'ok'
-        })
+  private clock(): Clock {
+    return { wall: this.wall(), monotonic: this.now() }
+  }
+
+  private elapsed(from: Clock, to: Clock): number {
+    const wall = to.wall - from.wall
+    const monotonic = to.monotonic - from.monotonic
+    if (!Number.isFinite(wall) || !Number.isFinite(monotonic) || wall < 0 || monotonic < 0 ||
+        Math.abs(wall - monotonic) > CLOCK_SKEW) fail('review_required')
+    return Math.max(wall, monotonic)
+  }
+
+  private checkPollGap(run: Run, budget?: (clock: Clock) => void): Clock {
+    const clock = this.clock()
+    if (this.elapsed(run.lastPoll, clock) > POLL_GAP) fail('review_required')
+    budget?.(clock)
+    return clock
+  }
+
+  private checkClock(run: Run, date: number, budget?: (clock: Clock) => void): void {
+    const clock = this.checkPollGap(run, budget)
+    if (!Number.isSafeInteger(date) || date <= 0 || Math.abs(Math.floor(clock.wall / 1000) - date) > 60 ||
+        date < run.timeHigh) fail('review_required')
+    run.lastPoll = clock
+    run.timeHigh = date
+  }
+
+  private enqueue(run: Run, action: Job, signal?: AbortSignal): Promise<void> {
+    if (run.queue.length >= MAX_PENDING) fail('busy')
+    const promise = new Promise<void>((resolve, reject) => {
+      const remove = () => {
+        const index = run.queue.indexOf(work)
+        if (index < 0) return
+        run.queue.splice(index, 1)
+        reject(new BridgeError('stopped'))
+        this.changed()
       }
-      return sentCount
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      this.orca.log(`[telegram-bridge] Sync error (${binding.orcaBotName}): ${msg}`)
-      return 0
-    } finally {
-      this.syncInFlight.delete(binding.id)
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Direct Send from Orca Panel -> Telegram
-  // ---------------------------------------------------------------------------
-
-  async sendManualMessage(input: {
-    bindingId: string
-    telegramChatId: number
-    text: string
-  }): Promise<{ ok: boolean; messageIds: number[] }> {
-    const binding = this.bindings.find((b) => b.id === input.bindingId)
-    if (!binding) throw new Error('Bot binding not found')
-    const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-    if (!token) throw new Error('Missing Telegram Bot Token for selected bot')
-
-    const text = input.text.trim()
-    if (!text) throw new Error('Message text cannot be empty')
-
-    const sent = await this.sendReplyWithAttachments(token, input.telegramChatId, text)
-
-    // If sending to a known group, also append to shared group transcript!
-    const group = this.groups.find((g) => g.chatId === input.telegramChatId)
-    if (group) {
-      await this.appendGroupTranscript({
-        id: makeId('msg'),
-        chatId: group.chatId,
-        senderType: 'bot',
-        senderName: binding.orcaBotName,
-        senderUsername: binding.telegramUsername ?? undefined,
-        bindingId: binding.id,
-        text,
-        messageId: sent[0]?.message_id,
-        timestamp: Date.now()
-      })
-    }
-
-    await this.recordActivity({
-      direction: 'orca->tg',
-      botName: binding.orcaBotName,
-      chatLabel: group ? group.title : `Chat ${input.telegramChatId}`,
-      summary: text.slice(0, 80),
-      status: 'ok'
-    })
-    return { ok: true, messageIds: sent.map((m) => m.message_id) }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Session Switching (/chats, /use, Inline Keyboard Callback Queries)
-  // ---------------------------------------------------------------------------
-
-  private resolveCommandTargetBot(cmdToken: string, fallback: BotBinding): BotBinding | null {
-    const atIdx = cmdToken.indexOf('@')
-    if (atIdx < 0) return fallback
-    const handle = cmdToken.slice(atIdx + 1).toLowerCase()
-    const match = this.bindings.find(
-      (b) => b.enabled && (b.telegramUsername?.toLowerCase() === handle || b.orcaBotName.toLowerCase() === handle)
-    )
-    return match ?? fallback
-  }
-
-  private async getSortedActiveChats(botName: string): Promise<OrcaChatInfo[]> {
-    const chats = await this.orcaCli.listBotChats(botName)
-    return chats
-      .filter((c) => !c.closed)
-      .sort((a, b) => {
-        if (a.home !== b.home) return a.home ? -1 : 1
-        return (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
-      })
-  }
-
-  private async applyChatSwitch(
-    binding: BotBinding,
-    telegramChatId: number | undefined,
-    target: { mode: 'home' | 'dedicated' | 'new'; chatId?: string | null; chatTitle?: string | null }
-  ): Promise<{ title: string; isHome: boolean }> {
-    const clearDedicatedKeys = () => {
-      if (telegramChatId !== undefined) {
-        delete this.dedicatedChats[`${binding.id}:${telegramChatId}`]
-      }
-      if (binding.dmTelegramChatId !== null) {
-        delete this.dedicatedChats[`${binding.id}:${binding.dmTelegramChatId}`]
-      }
-    }
-
-    if (target.mode === 'home') {
-      clearDedicatedKeys()
-      let homeId = this.orcaBots.find((b) => b.id === binding.orcaBotId || b.name === binding.orcaBotName)?.homeChatId ?? null
-      if (!homeId) {
+      const work = async () => {
+        signal?.removeEventListener('abort', remove)
         try {
-          const chats = await this.getSortedActiveChats(binding.orcaBotName)
-          homeId = chats.find((c) => c.home)?.id ?? chats[0]?.id ?? null
-        } catch {
-          // ignore
+          if (run.cancel.signal.aborted || signal?.aborted) fail('stopped')
+          await action()
+          resolve()
+        } catch (error) {
+          reject(error)
         }
       }
-      binding.chatTargetMode = 'home'
-      binding.targetChatId = homeId
-      binding.activeChatTitle = 'Home'
-      await Promise.all([this.saveDedicatedChats(), this.saveBindings()])
-      this.broadcastState()
-      return { title: 'Home', isHome: true }
-    }
-
-    if (target.mode === 'new') {
-      clearDedicatedKeys()
-      binding.chatTargetMode = 'dedicated'
-      binding.targetChatId = null
-      binding.activeChatTitle = null
-      await Promise.all([this.saveDedicatedChats(), this.saveBindings()])
-      this.broadcastState()
-      return { title: 'New Chat', isHome: false }
-    }
-
-    const chatId = (target.chatId ?? '').trim()
-    if (!chatId) {
-      throw new Error('Target chatId is required when switching to a specific chat')
-    }
-    const title = (target.chatTitle ?? '').trim() || chatId.slice(0, 8)
-    binding.chatTargetMode = 'dedicated'
-    binding.targetChatId = chatId
-    binding.activeChatTitle = title
-    if (telegramChatId !== undefined) {
-      this.dedicatedChats[`${binding.id}:${telegramChatId}`] = chatId
-    }
-    if (binding.dmTelegramChatId !== null && (telegramChatId === undefined || telegramChatId === binding.dmTelegramChatId)) {
-      this.dedicatedChats[`${binding.id}:${binding.dmTelegramChatId}`] = chatId
-    }
-    await Promise.all([this.saveDedicatedChats(), this.saveBindings()])
-    await this.recordActivity({
-      direction: 'system',
-      botName: binding.orcaBotName,
-      chatLabel: title.slice(0, 40),
-      summary: `Switched active Orca chat to "${title}"`,
-      status: 'ok'
+      run.queue.push(work)
+      signal?.addEventListener('abort', remove, { once: true })
+      if (signal?.aborted) remove()
     })
-    this.broadcastState()
-    return { title, isHome: false }
+    this.pump(run)
+    this.changed()
+    return promise
   }
 
-  private async buildChatPickerView(
-    binding: BotBinding,
-    telegramChatId: number,
-    page: number
-  ): Promise<{ text: string; replyMarkup?: TelegramInlineKeyboardMarkup }> {
-    const ws = getWorkerStrings(this.getLocale())
-    const chats = await this.getSortedActiveChats(binding.orcaBotName)
-    if (chats.length === 0) {
-      return { text: ws.chatsEmpty(binding.orcaBotName) }
+  private pump(run: Run): void {
+    if (run.working) return
+    const work = run.queue.shift()
+    if (!work) return
+    run.working = true
+    void work().finally(() => {
+      run.working = false
+      if (this.runs.get(run.binding.id) === run) this.changed()
+      this.pump(run)
+    }).catch(() => {})
+  }
+
+  private async dispatchText(run: Run, update: AcceptedUpdate, op: Operation): Promise<void> {
+    if (update.kind === 'help') {
+      const help = this.language === 'zh' ?
+        '已确认本人私聊。发送普通文字开始对话。' : 'Your private chat is verified. Send plain text to start a conversation.'
+      await this.forwardText(run, help, update.messageId, op)
+      return
     }
-
-    const currentChatId = await this.resolveTargetChatId(binding, telegramChatId)
-    const pageSize = 8
-    const totalPages = Math.max(1, Math.ceil(chats.length / pageSize))
-    const safePage = Math.max(0, Math.min(page, totalPages - 1))
-    const slice = chats.slice(safePage * pageSize, (safePage + 1) * pageSize)
-
-    const lines: string[] = [ws.chatsHeader(binding.orcaBotName, chats.length, safePage, totalPages), '']
-    const keyboard: TelegramInlineKeyboardButton[][] = []
-
-    slice.forEach((chat, idx) => {
-      const num = safePage * pageSize + idx + 1
-      const isActive = Boolean(currentChatId && chat.id === currentChatId)
-      const shortTitle = chat.title.length > 48 ? `${chat.title.slice(0, 48)}…` : chat.title
-      const marker = isActive ? '🟢' : '⚪'
-      const homeBadge = chat.home ? ' [Home]' : ''
-      lines.push(`${marker} **${num}. ${shortTitle}**${homeBadge} (\`${chat.id.slice(0, 8)}\`)`)
-
-      const btnTitle = chat.title.length > 30 ? `${chat.title.slice(0, 30)}…` : chat.title
-      const btnPrefix = isActive ? '✅ ' : ''
-      const btnLabel = chat.home ? `${btnPrefix}🏠 ${btnTitle}` : `${btnPrefix}${num}. ${btnTitle}`
-      keyboard.push([
-        {
-          text: btnLabel,
-          callback_data: chat.home ? 'c:h' : `c:u:${chat.id}`
-        }
-      ])
-    })
-
-    lines.push('', ws.chatsFooterHint)
-
-    // Quick action row
-    keyboard.push([
-      { text: ws.chatsBtnHome, callback_data: 'c:h' },
-      { text: ws.chatsBtnNew, callback_data: 'c:n' }
-    ])
-
-    // Pagination row
-    if (totalPages > 1) {
-      const navRow: TelegramInlineKeyboardButton[] = []
-      if (safePage > 0) {
-        navRow.push({ text: ws.chatsBtnPrev, callback_data: `c:p:${safePage - 1}` })
-      }
-      if (safePage < totalPages - 1) {
-        navRow.push({ text: ws.chatsBtnNext, callback_data: `c:p:${safePage + 1}` })
-      }
-      if (navRow.length > 0) keyboard.push(navRow)
-    }
-
-    // Back to Main Menu row
-    keyboard.push([{ text: ws.menuBtnBack, callback_data: 'm:main' }])
-
-    return {
-      text: lines.join('\n'),
-      replyMarkup: { inline_keyboard: keyboard }
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Interactive Control Menus (/menu for DM and Multi-Bot Group)
-  // ---------------------------------------------------------------------------
-
-  private async buildDmMenuView(
-    binding: BotBinding,
-    telegramChatId: number
-  ): Promise<{ text: string; replyMarkup: TelegramInlineKeyboardMarkup }> {
-    const locale = this.getLocale()
-    const ws = getWorkerStrings(locale)
-    const targetId = await this.resolveTargetChatId(binding, telegramChatId)
-    const activeChat =
-      binding.chatTargetMode === 'home'
-        ? 'Home Chat'
-        : binding.activeChatTitle || (targetId ? targetId.slice(0, 8) : ws.menuBtnNew)
-    const langLabel = locale === 'zh' ? '简体中文' : 'English'
-
-    const text = [
-      ws.menuDmTitle(binding.orcaBotName, binding.orcaAgent),
-      '',
-      ws.menuDmSummary(activeChat, binding.mirrorOrcaToTelegram, langLabel)
-    ].join('\n')
-
-    const keyboard: TelegramInlineKeyboardButton[][] = [
-      [
-        { text: ws.menuBtnChats, callback_data: 'm:chats' },
-        { text: ws.menuBtnNew, callback_data: 'c:n' }
-      ],
-      [
-        { text: ws.menuBtnHome, callback_data: 'm:home' },
-        { text: ws.menuBtnSync(binding.mirrorOrcaToTelegram), callback_data: 'm:sync' }
-      ],
-      [
-        { text: ws.menuBtnStatus, callback_data: 'm:status' },
-        { text: ws.menuBtnLang, callback_data: 'm:lang' }
-      ],
-      [
-        { text: ws.menuBtnHelp, callback_data: 'm:help' },
-        { text: ws.menuBtnId, callback_data: 'm:id' }
-      ],
-      [{ text: ws.menuBtnRefresh, callback_data: 'm:main' }]
-    ]
-
-    return { text, replyMarkup: { inline_keyboard: keyboard } }
-  }
-
-  private buildGroupMenuView(
-    group: GroupConfig
-  ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
-    const ws = getWorkerStrings(this.getLocale())
-    const lead = this.bindings.find((b) => b.id === group.leadBindingId)
-    const memberCount =
-      group.memberBindingIds.length > 0
-        ? group.memberBindingIds.length
-        : this.bindings.filter((b) => b.enabled && b.hasToken).length
-
-    const text = [
-      ws.menuGroupTitle(group.title, memberCount),
-      '',
-      ws.menuGroupSummary(group.mode, lead?.orcaBotName ?? null, group.allowBotToBotMentions, group.maxBotHops)
-    ].join('\n')
-
-    const modeMark = (m: GroupMode, label: string) => (group.mode === m ? `✅ ${label}` : label)
-
-    const keyboard: TelegramInlineKeyboardButton[][] = [
-      [
-        { text: ws.menuBtnGroupBots, callback_data: 'g:bots' },
-        { text: ws.menuBtnChats, callback_data: 'm:chats' }
-      ],
-      [
-        { text: modeMark('mention', ws.menuBtnModeMention), callback_data: 'g:mode:mention' },
-        { text: modeMark('lead', ws.menuBtnModeLead), callback_data: 'g:mode:lead' },
-        { text: modeMark('broadcast', ws.menuBtnModeBroadcast), callback_data: 'g:mode:broadcast' }
-      ],
-      [
-        { text: ws.menuBtnPickLead, callback_data: 'g:leadmenu' },
-        { text: ws.menuBtnHandoff(group.allowBotToBotMentions), callback_data: 'g:handoff' }
-      ],
-      [
-        { text: '➖', callback_data: 'g:hops:-1' },
-        { text: ws.menuBtnHopsLabel(group.maxBotHops), callback_data: 'g:noop' },
-        { text: '➕', callback_data: 'g:hops:+1' }
-      ],
-      [
-        { text: ws.menuBtnStop, callback_data: 'g:stop' },
-        { text: ws.menuBtnLang, callback_data: 'm:lang' }
-      ],
-      [{ text: ws.menuBtnRefresh, callback_data: 'm:main' }]
-    ]
-
-    return { text, replyMarkup: { inline_keyboard: keyboard } }
-  }
-
-  private buildGroupLeadPickerView(
-    group: GroupConfig
-  ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
-    const ws = getWorkerStrings(this.getLocale())
-    const members = this.bindings.filter(
-      (b) => b.enabled && (group.memberBindingIds.length === 0 || group.memberBindingIds.includes(b.id))
-    )
-    const keyboard: TelegramInlineKeyboardButton[][] = members.map((b) => {
-      const active = group.leadBindingId === b.id ? '✅ ' : ''
-      const handle = b.telegramUsername ? ` (@${b.telegramUsername})` : ''
-      return [{ text: `${active}⭐ ${b.orcaBotName}${handle}`, callback_data: `g:lead:${b.id}` }]
-    })
-    keyboard.push([
-      { text: ws.menuBtnClearLead, callback_data: 'g:lead:none' },
-      { text: ws.menuBtnBack, callback_data: 'm:main' }
-    ])
-    return {
-      text: ws.menuLeadPickerTitle(group.title),
-      replyMarkup: { inline_keyboard: keyboard }
-    }
-  }
-
-  private async buildMainMenuView(
-    binding: BotBinding,
-    telegramChatId: number,
-    chatType: TelegramMessage['chat']['type']
-  ): Promise<{ text: string; replyMarkup: TelegramInlineKeyboardMarkup }> {
-    if (chatType === 'group' || chatType === 'supergroup') {
-      const group = this.groups.find((g) => g.chatId === telegramChatId)
-      if (group) {
-        return this.buildGroupMenuView(group)
-      }
-    }
-    return this.buildDmMenuView(binding, telegramChatId)
-  }
-
-  private async sendMainMenu(
-    binding: BotBinding,
-    telegramChatId: number,
-    chatType: TelegramMessage['chat']['type'],
-    replyToMessageId?: number,
-    messageThreadId?: number
-  ): Promise<void> {
-    const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-    if (!token) return
-    const view = await this.buildMainMenuView(binding, telegramChatId, chatType)
-    await this.telegram.sendMessage(token, {
-      chatId: telegramChatId,
-      text: view.text,
-      replyToMessageId,
-      messageThreadId,
-      replyMarkup: view.replyMarkup
-    })
-  }
-
-  private async sendChatPicker(
-    binding: BotBinding,
-    telegramChatId: number,
-    page: number,
-    replyToMessageId?: number,
-    messageThreadId?: number
-  ): Promise<void> {
-    const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-    if (!token) return
+    let reply: string | null
     try {
-      const view = await this.buildChatPickerView(binding, telegramChatId, page)
-      await this.telegram.sendMessage(token, {
-        chatId: telegramChatId,
-        text: view.text,
-        replyToMessageId,
-        messageThreadId,
-        replyMarkup: view.replyMarkup
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      await this.replyWithToken(binding, telegramChatId, `⚠️ ${msg}`, replyToMessageId, messageThreadId)
-    }
-  }
-
-  private async handleUseChatCommand(
-    binding: BotBinding,
-    telegramChatId: number,
-    rawQuery: string,
-    replyToMessageId?: number,
-    messageThreadId?: number
-  ): Promise<void> {
-    const ws = getWorkerStrings(this.getLocale())
-    const query = rawQuery.trim()
-    if (!query) {
-      await this.replyWithToken(binding, telegramChatId, ws.chatUseUsage, replyToMessageId, messageThreadId)
-      return
-    }
-
-    const lower = query.toLowerCase()
-    if (lower === 'home') {
-      const switched = await this.applyChatSwitch(binding, telegramChatId, { mode: 'home' })
-      await this.replyWithToken(
-        binding,
-        telegramChatId,
-        ws.chatSwitched(binding.orcaBotName, switched.title, true),
-        replyToMessageId,
-        messageThreadId
-      )
-      return
-    }
-    if (lower === 'new') {
-      await this.applyChatSwitch(binding, telegramChatId, { mode: 'new' })
-      await this.replyWithToken(binding, telegramChatId, ws.switchedToNew, replyToMessageId, messageThreadId)
-      return
-    }
-
-    const chats = await this.getSortedActiveChats(binding.orcaBotName)
-    let matched: OrcaChatInfo | undefined
-
-    // 1. Match 1-based numeric index from /chats
-    if (/^\d+$/.test(query)) {
-      const idx = Number(query) - 1
-      if (idx >= 0 && idx < chats.length) {
-        matched = chats[idx]
+      const authorized = await this.authorize(run, op)
+      authorized()
+      const { orca } = this.deps
+      const { binding, gen } = run
+      if (!run.session) {
+        const created = await orca.createEmpty(binding.target, gen.authority, op.signal, op.guard)
+        op.guard()
+        run.session = created
       }
-    }
-
-    // 2. Match exact ID or ID prefix
-    if (!matched) {
-      matched = chats.find((c) => c.id.toLowerCase() === lower || c.id.toLowerCase().startsWith(lower))
-    }
-
-    // 3. Match title substring (case-insensitive)
-    if (!matched) {
-      matched = chats.find((c) => c.title.toLowerCase().includes(lower))
-    }
-
-    if (!matched) {
-      await this.replyWithToken(binding, telegramChatId, ws.chatNotFound(query), replyToMessageId, messageThreadId)
-      return
-    }
-
-    const switched = await this.applyChatSwitch(binding, telegramChatId, {
-      mode: matched.home ? 'home' : 'dedicated',
-      chatId: matched.id,
-      chatTitle: matched.title
-    })
-    await this.replyWithToken(
-      binding,
-      telegramChatId,
-      ws.chatSwitched(binding.orcaBotName, switched.title, switched.isHome),
-      replyToMessageId,
-      messageThreadId
-    )
-  }
-
-  private async handleCallbackQuery(binding: BotBinding, query: TelegramCallbackQuery): Promise<void> {
-    const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-    if (!token) return
-
-    const ws = getWorkerStrings(this.getLocale())
-    const chat = query.message?.chat
-    const chatId = chat?.id
-    const chatType = chat?.type ?? 'private'
-    const userId = query.from?.id
-
-    if (!userId || !chatId || !this.isUserAuthorized(userId, chatId, chatType)) {
-      await this.telegram.answerCallbackQuery(token, {
-        callbackQueryId: query.id,
-        text: ws.callbackUnauthorized,
-        showAlert: true
-      }).catch(() => {})
-      return
-    }
-
-    const data = (query.data ?? '').trim()
-    const editCurrent = async (text: string, replyMarkup?: TelegramInlineKeyboardMarkup) => {
-      if (!query.message) return
-      await this.telegram
-        .editMessageText(token, {
-          chatId,
-          messageId: query.message.message_id,
-          text,
-          replyMarkup
-        })
-        .catch(() => {})
-    }
-    const toast = async (text?: string, showAlert = false) => {
-      await this.telegram
-        .answerCallbackQuery(token, { callbackQueryId: query.id, text, showAlert })
-        .catch(() => {})
-    }
-
-    try {
-      // --- Main Menu & DM Controls ---
-      if (data === 'm:main') {
-        const view = await this.buildMainMenuView(binding, chatId, chatType)
-        await toast(ws.menuToastRefreshed)
-        await editCurrent(view.text, view.replyMarkup)
-        return
+      const session = run.session
+      const before = await orca.page(binding.target, session, gen.authority, op.signal, op.guard)
+      op.guard()
+      if (before.state === 'working' || (before.entries.length && before.state !== 'done') ||
+          !hasPrefix(session.last, fingerprints(before))) fail('unproven')
+      this.observeChatWindow(run, before)
+      if (run.chatWindow === 'full') return
+      const mirror = run.sync ? this.runOperation(run, run.syncCancel) : undefined
+      const syncLease = run.syncCancel
+      if (mirror && before.state === 'done') {
+        await this.processSyncPage(run, before, mirror).catch(() => {})
       }
-
-      if (data === 'm:chats') {
-        const view = await this.buildChatPickerView(binding, chatId, 0)
-        await toast()
-        await editCurrent(view.text, view.replyMarkup)
-        return
-      }
-
-      if (data === 'm:home') {
-        const switched = await this.applyChatSwitch(binding, chatId, { mode: 'home' })
-        await toast(ws.chatSwitchToast(switched.title))
-        const view = await this.buildMainMenuView(binding, chatId, chatType)
-        await editCurrent(view.text, view.replyMarkup)
-        return
-      }
-
-      if (data === 'm:sync') {
-        binding.mirrorOrcaToTelegram = !binding.mirrorOrcaToTelegram
-        await this.saveBindings()
-        this.broadcastState()
-        await toast(ws.syncToggled(binding.mirrorOrcaToTelegram))
-        const view = await this.buildMainMenuView(binding, chatId, chatType)
-        await editCurrent(view.text, view.replyMarkup)
-        return
-      }
-
-      if (data === 'm:lang') {
-        const nextLang = this.getLocale() === 'zh' ? 'en' : 'zh'
-        await this.setLanguage(nextLang)
-        const nextWs = getWorkerStrings(this.getLocale())
-        await toast(nextWs.menuToastLangSwitched)
-        const view = await this.buildMainMenuView(binding, chatId, chatType)
-        await editCurrent(view.text, view.replyMarkup)
-        return
-      }
-
-      if (data === 'm:status') {
-        const target = await this.resolveTargetChatId(binding, chatId)
-        const text = ws.dmStatus(
-          binding.orcaBotName,
-          binding.orcaAgent,
-          binding.chatTargetMode === 'home',
-          target,
-          binding.mirrorOrcaToTelegram
-        )
-        await toast()
-        await editCurrent(text, { inline_keyboard: [[{ text: ws.menuBtnBack, callback_data: 'm:main' }]] })
-        return
-      }
-
-      if (data === 'm:help') {
-        await toast()
-        await editCurrent(ws.helpText(binding.orcaBotName), {
-          inline_keyboard: [[{ text: ws.menuBtnBack, callback_data: 'm:main' }]]
-        })
-        return
-      }
-
-      if (data === 'm:id') {
-        await toast()
-        await editCurrent(`User ID: \`${userId}\`\nChat ID: \`${chatId}\`\nChat Type: \`${chatType}\``, {
-          inline_keyboard: [[{ text: ws.menuBtnBack, callback_data: 'm:main' }]]
-        })
-        return
-      }
-
-      // --- Multi-Bot Group Menu Controls ---
-      if (data.startsWith('g:')) {
-        const group = this.groups.find((g) => g.chatId === chatId)
-        if (!group) {
-          await toast()
-          return
-        }
-
-        if (data === 'g:noop') {
-          await toast()
-          return
-        }
-
-        if (data === 'g:bots') {
-          const members = this.bindings.filter(
-            (b) => b.enabled && (group.memberBindingIds.length === 0 || group.memberBindingIds.includes(b.id))
-          )
-          const lines = [
-            ws.groupBotsHeader(group.title, members.length),
-            ...members.map((b) => {
-              const handle = b.telegramUsername ? `@${b.telegramUsername}` : '(no username)'
-              const leadTag = group.leadBindingId === b.id ? ws.groupLeadStar : ''
-              return `• ${b.orcaBotName} (${handle}) [${b.orcaAgent}]${leadTag}`
-            }),
-            '',
-            ws.groupBotsFooter(group.mode, group.allowBotToBotMentions, group.maxBotHops)
-          ]
-          await toast()
-          await editCurrent(lines.join('\n'), {
-            inline_keyboard: [[{ text: ws.menuBtnBack, callback_data: 'm:main' }]]
-          })
-          return
-        }
-
-        if (data.startsWith('g:mode:')) {
-          const mode = data.slice(7)
-          if (mode === 'mention' || mode === 'lead' || mode === 'broadcast') {
-            group.mode = mode
-            await this.saveGroups()
-            this.broadcastState()
-            await toast(ws.groupModeUpdated(mode))
-            const view = this.buildGroupMenuView(group)
-            await editCurrent(view.text, view.replyMarkup)
+      op.guard()
+      const sendAllowed = await this.authorize(run, op)
+      sendAllowed()
+      const result = await orca.send(binding.target, session, before, update.text, gen.authority, op.signal, op.guard,
+        async (nonce) => {
+          const credentials = await this.checkCredentials(run, op)
+          return () => {
+            credentials()
+            run.nonces.add(nonce)
           }
-          return
-        }
-
-        if (data === 'g:leadmenu') {
-          await toast()
-          const view = this.buildGroupLeadPickerView(group)
-          await editCurrent(view.text, view.replyMarkup)
-          return
-        }
-
-        if (data.startsWith('g:lead:')) {
-          const target = data.slice(7)
-          if (target === 'none') {
-            group.leadBindingId = null
-            await this.saveGroups()
-            this.broadcastState()
-            await toast(ws.groupLeadCleared)
-          } else {
-            const match = this.bindings.find((b) => b.id === target)
-            if (match) {
-              group.leadBindingId = match.id
-              if (group.mode === 'mention') group.mode = 'lead'
-              await this.saveGroups()
-              this.broadcastState()
-              await toast(ws.groupLeadUpdated(match.orcaBotName, group.mode))
-            }
-          }
-          const view = this.buildGroupMenuView(group)
-          await editCurrent(view.text, view.replyMarkup)
-          return
-        }
-
-        if (data === 'g:handoff') {
-          group.allowBotToBotMentions = !group.allowBotToBotMentions
-          await this.saveGroups()
-          this.broadcastState()
-          await toast(ws.menuToastHandoff(group.allowBotToBotMentions))
-          const view = this.buildGroupMenuView(group)
-          await editCurrent(view.text, view.replyMarkup)
-          return
-        }
-
-        if (data === 'g:hops:-1' || data === 'g:hops:+1') {
-          const delta = data.endsWith('+1') ? 1 : -1
-          group.maxBotHops = Math.max(0, Math.min(8, group.maxBotHops + delta))
-          await this.saveGroups()
-          this.broadcastState()
-          await toast(ws.menuToastHops(group.maxBotHops))
-          const view = this.buildGroupMenuView(group)
-          await editCurrent(view.text, view.replyMarkup)
-          return
-        }
-
-        if (data === 'g:stop') {
-          this.cancelGroupTurn(group.chatId)
-          await toast(ws.groupStopped)
-          return
-        }
-      }
-
-      // --- Chat Picker Controls ---
-      if (data === 'c:h') {
-        const switched = await this.applyChatSwitch(binding, chatId, { mode: 'home' })
-        await toast(ws.chatSwitchToast(switched.title))
-        const view = await this.buildChatPickerView(binding, chatId, 0)
-        await editCurrent(view.text, view.replyMarkup)
-        return
-      }
-
-      if (data === 'c:n') {
-        await this.applyChatSwitch(binding, chatId, { mode: 'new' })
-        await toast(ws.chatSwitchToast(ws.chatsBtnNew))
-        await this.replyWithToken(binding, chatId, ws.switchedToNew, query.message?.message_id, query.message?.message_thread_id)
-        return
-      }
-
-      if (data.startsWith('c:p:')) {
-        const page = Number(data.slice(4))
-        await toast()
-        if (Number.isInteger(page)) {
-          const view = await this.buildChatPickerView(binding, chatId, page)
-          await editCurrent(view.text, view.replyMarkup)
-        }
-        return
-      }
-
-      if (data.startsWith('c:u:')) {
-        const targetId = data.slice(4).trim()
-        const chats = await this.getSortedActiveChats(binding.orcaBotName)
-        const matched = chats.find((c) => c.id === targetId || c.id.startsWith(targetId))
-        if (!matched) {
-          await toast(ws.chatNotFound(targetId.slice(0, 8)), true)
-          return
-        }
-        const switched = await this.applyChatSwitch(binding, chatId, {
-          mode: matched.home ? 'home' : 'dedicated',
-          chatId: matched.id,
-          chatTitle: matched.title
         })
-        await toast(ws.chatSwitchToast(switched.title.slice(0, 60)))
-        const idx = chats.findIndex((c) => c.id === matched.id)
-        const page = idx >= 0 ? Math.floor(idx / 8) : 0
-        const view = await this.buildChatPickerView(binding, chatId, page)
-        await editCurrent(view.text, view.replyMarkup)
-        return
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      await toast(msg.slice(0, 180), true)
+      op.guard()
+      session.last = fingerprints(result.final)
+      this.observeChatWindow(run, result.final)
+      if (run.sync && run.syncCancel === syncLease) run.baseline = session.last
+      reply = result.reply
+    } catch (error) {
+      this.block(run, 'new_chat_required')
+      throw error
     }
+    this.schedule(run)
+    this.changed()
+    if (reply !== null) await this.forwardText(run, reply, update.messageId, op)
   }
 
-  // ---------------------------------------------------------------------------
-  // Internal Helpers
-  // ---------------------------------------------------------------------------
+  private observeChatWindow(run: Run, page: Page): void {
+    const size = page.entries.length
+    const next = CHAT_WINDOW_LIMIT - size < MIN_TURN_ENTRIES ? 'full' : size >= CHAT_WINDOW_WARNING ? 'near' : 'normal'
+    if (run.chatWindow === next) return
+    run.chatWindow = next
+    this.changed()
+  }
 
-  private async resolveTargetChatId(binding: BotBinding, telegramChatId?: number): Promise<string | null> {
-    if (binding.chatTargetMode === 'dedicated') {
-      if (telegramChatId !== undefined) {
-        const dedicated = this.dedicatedChats[`${binding.id}:${telegramChatId}`]
-        if (dedicated) return dedicated
-      }
-      return binding.targetChatId || null
-    }
-    if (binding.targetChatId) return binding.targetChatId
-
-    // Auto-discover the bot's Home Chat
+  private async sync(run: Run, session: Session, op: Operation, sampled: () => void): Promise<void> {
+    op.guard()
+    if (!run.sync || run.session !== session) fail('denied')
+    const authorized = await this.authorize(run, op)
+    authorized()
+    let page: Awaited<ReturnType<OrcaAdapter['page']>>
     try {
-      const chats = await this.orcaCli.listBotChats(binding.orcaBotName)
-      const home = chats.find((c) => c.home && !c.closed) ?? chats.find((c) => !c.closed)
-      if (home) {
-        binding.targetChatId = home.id
-        binding.activeChatTitle = home.title || 'Home'
-        await this.saveBindings()
-        return home.id
-      }
-    } catch {
-      // ignore
+      page = await this.deps.orca.page(run.binding.target, session, run.gen.authority, op.signal, op.guard)
+    } catch (error) {
+      if (!op.signal.aborted && codeOf(error, 'unproven') !== 'busy') this.block(run, 'new_chat_required')
+      throw error
     }
-    return null
+    op.guard()
+    sampled()
+    if (page.state === 'done') await this.processSyncPage(run, page, op)
   }
 
-  private async sendPromptToOrcaBot(params: {
-    binding: BotBinding
-    telegramChatId: number
-    subject: string
-    prompt: string
-    signal?: AbortSignal
-  }): Promise<{ chatId: string; replyText: string }> {
-    const { binding, telegramChatId, subject, prompt, signal } = params
-    this.tgTurnActive.add(binding.id)
-    try {
-      const targetChatId = await this.resolveTargetChatId(binding, telegramChatId)
-
-      if (binding.chatTargetMode === 'dedicated' && !targetChatId) {
-        const created = await this.orcaCli.createDedicatedChat({
-          botName: binding.orcaBotName,
-          agent: binding.orcaAgent,
-          homeChatId: binding.targetChatId,
-          subject,
-          text: prompt,
-          timeoutSec: this.settings.replyTimeoutSec,
-          signal
-        })
-        this.dedicatedChats[`${binding.id}:${telegramChatId}`] = created.chatId
-        binding.targetChatId = created.chatId
-        binding.activeChatTitle = subject.slice(0, 60)
-        await Promise.all([this.saveDedicatedChats(), this.saveBindings()])
-        this.broadcastState()
-        this.echoSuppressor.record(created.chatId, 'user', prompt)
-        if (created.replyText) {
-          this.echoSuppressor.record(created.chatId, 'assistant', created.replyText)
-          const now = Date.now()
-          this.watermarks[binding.id] = {
-            chatId: created.chatId,
-            lastEntryHash: hashEntry('assistant', created.replyText),
-            entryCount: 2,
-            initializedAt: now,
-            updatedAt: now
-          }
-          await this.saveWatermarks()
-        }
-        return { chatId: created.chatId, replyText: created.replyText }
-      }
-
-      if (!targetChatId) {
-        throw new Error(`找不到 Orca Bot「${binding.orcaBotName}」的活动聊天，请先在 Orca 中打开该 Bot 的主聊天。`)
-      }
-
-      // Record user prompt in echo suppressor BEFORE sending so Orca->TG watcher does not echo it back
-      this.echoSuppressor.record(targetChatId, 'user', prompt)
-
-      const result = await this.orcaCli.sendAndWait({
-        botName: binding.orcaBotName,
-        chatId: targetChatId,
-        text: prompt,
-        timeoutSec: this.settings.replyTimeoutSec,
-        signal
-      })
-
-      if (result.replyText) {
-        this.echoSuppressor.record(targetChatId, 'assistant', result.replyText)
-        // Advance this binding's sync watermark immediately while tgTurnActive is still held
-        // so agent.status.changed / sync timer never double-sends this Telegram-originated reply!
-        const prevWm = this.watermarks[binding.id]
-        const now = Date.now()
-        this.watermarks[binding.id] = {
-          chatId: result.chatId,
-          lastEntryHash: hashEntry('assistant', result.replyText),
-          entryCount: (prevWm?.entryCount ?? 0) + 2,
-          initializedAt: prevWm?.initializedAt ?? now,
-          updatedAt: now
-        }
-        await this.saveWatermarks()
-      }
-
-      return { chatId: result.chatId, replyText: result.replyText }
-    } finally {
-      this.tgTurnActive.delete(binding.id)
+  private async processSyncPage(run: Run, page: Awaited<ReturnType<OrcaAdapter['page']>>, op: Operation): Promise<void> {
+    op.guard()
+    if (!run.session || !hasPrefix(run.session.last, fingerprints(page))) {
+      this.block(run, 'new_chat_required')
+      fail('unproven')
+    }
+    this.observeChatWindow(run, page)
+    const diff = syncDiff(run.baseline, page, run.mirror)
+    run.baseline = diff.next
+    const text = diff.messages.map((item) => outText(item, run.binding.token, run.nonces))
+    for (const item of text) {
+      await this.forwardText(run, item, undefined, op)
+      op.guard()
     }
   }
 
-  private async downloadAttachments(binding: BotBinding, message: TelegramMessage): Promise<string[]> {
-    const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-    if (!token) return []
-    const downloaded: string[] = []
-
-    try {
-      if (message.photo && message.photo.length > 0) {
-        const largest = message.photo[message.photo.length - 1]
-        const saved = await this.telegram.downloadFile(
-          token,
-          largest.file_id,
-          this.downloadDir,
-          `photo-${message.message_id}.jpg`
-        )
-        downloaded.push(saved)
+  private async waitSync(pass: SyncPass, op: Operation): Promise<void> {
+    op.guard()
+    if (pass.waiters.size >= MAX_PENDING) fail('busy')
+    await new Promise<void>((resolve, reject) => {
+      const leave = () => {
+        pass.waiters.delete(waiter)
+        op.signal.removeEventListener('abort', abort)
       }
-      if (message.document) {
-        const saved = await this.telegram.downloadFile(
-          token,
-          message.document.file_id,
-          this.downloadDir,
-          message.document.file_name || `doc-${message.message_id}`
-        )
-        downloaded.push(saved)
+      const waiter: SyncWaiter = {
+        resolve: () => { leave(); resolve() },
+        reject: (error) => { leave(); reject(error) }
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      this.orca.log(`[telegram-bridge] Attachment download failed: ${msg}`)
-    }
-    return downloaded
+      const abort = () => {
+        waiter.reject(new BridgeError('stopped'))
+        if (!pass.automatic && pass.waiters.size === 0) pass.cancel.abort()
+      }
+      pass.waiters.add(waiter)
+      op.signal.addEventListener('abort', abort, { once: true })
+    })
+    op.guard()
   }
 
-  private async sendReplyWithAttachments(
-    token: string,
-    chatId: number,
-    rawText: string,
-    replyToMessageId?: number,
-    messageThreadId?: number
-  ): Promise<TelegramMessage[]> {
-    const { cleanText, filePaths } = extractOutgoingFileMarkers(rawText)
-    let sent: TelegramMessage[] = []
-
-    if (cleanText) {
-      sent = await this.telegram.sendMessage(token, {
-        chatId,
-        text: cleanText,
-        replyToMessageId,
-        messageThreadId
-      })
+  private requestSync(run: Run, session: Session, automatic: boolean, catchUp = false): SyncPass {
+    const mode = run.syncCancel
+    const current = run.syncPass
+    if (current?.session === session && current.mode === mode && !current.cancel.signal.aborted) {
+      current.automatic ||= automatic
+      current.catchUp ||= catchUp
+      return current
     }
+    const cancel = new AbortController()
+    const active = this.runOperation(run, mode)
+    const signal = AbortSignal.any([active.signal, cancel.signal])
+    const op = { signal, guard: () => {
+      active.guard()
+      if (signal.aborted || run.session !== session) fail('stopped')
+    } }
+    const result = this.enqueue(run, () => this.sync(run, session, op, () => { pass.sampled = true }), signal)
+    const pass: SyncPass = { session, mode, cancel, waiters: new Set(), automatic, sampled: false, catchUp }
+    run.syncPass = pass
+    const finish = (settle: (waiter: SyncWaiter) => void, error?: unknown) => {
+      if (run.syncPass === pass && this.runs.get(run.binding.id) === run) {
+        run.syncPass = undefined
+        if (error && pass.automatic && !signal.aborted) run.lastCode = codeOf(error, 'unproven')
+        this.schedule(run)
+        this.changed()
+      }
+      for (const waiter of pass.waiters) settle(waiter)
+    }
+    void result.then(() => finish((waiter) => waiter.resolve()),
+      (error: unknown) => finish((waiter) => waiter.reject(error), error)).catch(() => {})
+    return pass
+  }
 
-    for (const fp of filePaths) {
+  private schedule(run: Run, ms = 15000): void {
+    run.cancelSyncTimer?.()
+    run.cancelSyncTimer = undefined
+    const { session, syncCancel: mode } = run
+    if (!run.sync || !session || run.state !== 'verified' || run.cancel.signal.aborted || run.syncPass) return
+    const tick = () => {
+      if (run.cancelSyncTimer !== cancel || this.runs.get(run.binding.id) !== run ||
+          run.syncCancel !== mode || run.session !== session || !run.sync) return
+      run.cancelSyncTimer = undefined
       try {
-        const fileMsg = await this.telegram.sendFile(token, {
-          chatId,
-          filePath: fp,
-          replyToMessageId: sent.length === 0 ? replyToMessageId : undefined,
-          messageThreadId
-        })
-        sent.push(fileMsg)
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        this.orca.log(`[telegram-bridge] Failed to upload file ${fp}: ${msg}`)
+        this.requestSync(run, session, true)
+      } catch (error) {
+        run.lastCode = codeOf(error, 'unproven')
+        this.schedule(run)
+        this.changed()
       }
     }
-    return sent
+    const timer = this.deps.syncTimer ?? ((action, delayMs) => {
+      const handle = setTimeout(action, delayMs)
+      return () => clearTimeout(handle)
+    })
+    const cancel = timer(tick, ms)
+    run.cancelSyncTimer = cancel
   }
 
-  private async replyWithToken(
-    binding: BotBinding,
-    chatId: number,
-    text: string,
-    replyToMessageId?: number,
-    messageThreadId?: number
-  ): Promise<void> {
-    const token = await this.orca.secrets.get(tokenSecretKey(binding.id))
-    if (!token) return
+  private dropRuns(): void {
+    const retired = [...this.runs.values()]
+    this.runs.clear()
+    for (const run of retired) this.clean(run)
+  }
+
+  private retire(run: Run): void {
+    this.runs.delete(run.binding.id)
+    this.clean(run)
+  }
+
+  private clean(run: Run): void {
+    run.cancel.abort()
+    run.syncCancel.abort()
+    run.fileCancel.abort()
+    run.cancelSyncTimer?.()
+    run.cancelSyncTimer = undefined
+    run.syncPass = undefined
+    if (run.session) this.deps.retired.add(run.session.id)
+    run.session = undefined
+    run.baseline = null
+    run.offset = undefined
+    run.nonces.clear()
+    run.fileTickets.clear()
+    run.outbox.close()
+    for (const action of run.queue.splice(0)) void action().catch(() => {})
+  }
+
+  private block(run: Run, error: Code): void {
+    if (this.runs.get(run.binding.id) !== run) return
+    this.retire(run)
+    this.failures.set(run.binding.id, error)
+    this.changed()
+  }
+
+  private changed(): void {
+    if (this.dead) return
+    this.revision = randomTicket()
     try {
-      await this.telegram.sendMessage(token, {
-        chatId,
-        text,
-        replyToMessageId,
-        messageThreadId
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      this.orca.log(`[telegram-bridge] sendMessage failed (${binding.orcaBotName}): ${msg}`)
-    }
-  }
-
-  private startTypingLoop(token: string, chatId: number, messageThreadId?: number): () => void {
-    let active = true
-    const pulse = () => {
-      if (!active || this.disposed) return
-      void this.telegram.sendChatAction(token, chatId, 'typing', messageThreadId).catch(() => {})
-    }
-    pulse()
-    const timer = setInterval(pulse, 4500)
-    return () => {
-      active = false
-      clearInterval(timer)
-    }
-  }
-
-  private adjustInFlight(bindingId: string, delta: number): void {
-    const prev = this.statuses[bindingId] ?? { bindingId, state: 'stopped', inFlightCount: 0 }
-    this.statuses[bindingId] = {
-      ...prev,
-      inFlightCount: Math.max(0, prev.inFlightCount + delta)
-    }
-    this.broadcastState()
-  }
-
-  private async enqueueForBot(bindingId: string, task: () => Promise<void>): Promise<void> {
-    const prev = this.botQueues.get(bindingId) ?? Promise.resolve()
-    const next = prev.catch(() => {}).then(task)
-    this.botQueues.set(bindingId, next)
-    await next
+      this.host.panels.post('private.changed', this.state())
+    } catch {}
   }
 }

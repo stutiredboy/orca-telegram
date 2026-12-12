@@ -1,150 +1,101 @@
-// Shared JSON-serializable domain types for Telegram Bridge.
+export type Language = 'auto' | 'en' | 'zh'
+export type Locale = 'en' | 'zh'
 
-export type GroupMode = 'mention' | 'lead' | 'broadcast'
-export type ChatTargetMode = 'home' | 'dedicated'
-export type PluginLanguage = 'auto' | 'en' | 'zh'
-export type ResolvedLocale = 'en' | 'zh'
+export const AGENTS = ['codex', 'claude'] as const
+export type Agent = (typeof AGENTS)[number]
+export const DEFAULT_LANGUAGE: Language = 'auto'
 
-export interface OrcaBotInfo {
-  id: string
+export type Code =
+  | 'invalid_input' | 'denied' | 'stopped' | 'review_required' | 'storage_failed'
+  | 'transport_failed' | 'unknown_delivery' | 'unproven' | 'busy' | 'expired'
+  | 'proxy_conflict' | 'poll_conflict' | 'backlog_limit' | 'new_chat_required'
+
+export class BridgeError extends Error {
+  constructor(readonly code: Code) {
+    super(code)
+  }
+}
+
+export function fail(code: Code): never {
+  throw new BridgeError(code)
+}
+
+export function codeOf(error: unknown, fallback: Code): Code {
+  return error instanceof BridgeError ? error.code : fallback
+}
+
+export type Result<T> = { ok: true; value: T } | { ok: false; code: Code }
+export type RunState = 'stopped' | 'verifying' | 'draining' | 'listening' | 'verified' | 'blocked' | 'deleting'
+
+export type BotSelection = {
+  bot: string
   name: string
-  agent: string
-  paused: boolean
-  specialty: string
-  homeChatId: string | null
-  chatsCount: number
+  folder: string
+  folderKey: string
+  agent: Agent
 }
 
-export interface OrcaChatInfo {
+export type BindingSecret = {
+  schema: 1
   id: string
-  title: string
-  home: boolean
-  closed: boolean
-  lastActivityAt: number
-  lastAsked: string | null
-  lastSaid: string | null
+  ownerId: string
+  tgBotId: string
+  target: BotSelection
+  token: string
 }
 
-export interface OrcaSessionEntry {
-  kind: string
-  role?: 'user' | 'assistant' | 'system'
-  text?: string
-  name?: string
-  state?: string
-}
-
-export interface BotBinding {
+export type BindingCard = {
   id: string
-  orcaBotId: string
-  orcaBotName: string
-  orcaAgent: string
-  enabled: boolean
-  hasToken: boolean
-  telegramBotId: number | null
-  telegramUsername: string | null
-  telegramFirstName: string | null
-  chatTargetMode: ChatTargetMode
-  targetChatId: string | null
-  activeChatTitle?: string | null
-  dmTelegramChatId: number | null
-  mirrorOrcaToTelegram: boolean
-  lastUpdateOffset: number
+  bot: string
+  folder: string
+  agent: Agent
+  ownerId: string
+  tgBotId: string
+  ticket: string
 }
 
-export interface GroupConfig {
-  chatId: number
-  title: string
-  type: 'group' | 'supergroup'
-  enabled: boolean
-  mode: GroupMode
-  leadBindingId: string | null
-  memberBindingIds: string[]
-  allowBotToBotMentions: boolean
-  maxBotHops: number
-  mirrorOrcaToTelegram: boolean
-  lastActiveAt: number
-}
+export type Preview = { bot: string; ownerId: string; tgBotId: string; name: string; size: number; ticket: string; ttlMs: number }
 
-export interface GroupTranscriptEntry {
+export type BindingView = {
   id: string
-  chatId: number
-  senderType: 'human' | 'bot'
-  senderName: string
-  senderUsername?: string
-  bindingId?: string
-  text: string
-  messageId?: number
-  timestamp: number
+  revision: string
+  state: RunState
+  verified: boolean
+  sync: boolean
+  mirror: boolean
+  upload: boolean
+  hasSession: boolean
+  chatWindow: 'normal' | 'near' | 'full'
+  pendingCount: number
+  lastCode: Code | null
 }
 
-export interface AccessControlConfig {
-  allowedUserIds: number[]
-  allowedGroupIds: number[]
-  pairingCode: string | null
+export type Snapshot = {
+  revision: string
+  bindings: BindingView[]
+  language: Language
+  compatibility: 'unchecked' | 'ready' | 'review_required'
+  lastCode: Code | null
 }
 
-export interface BotRuntimeStatus {
-  bindingId: string
-  state: 'stopped' | 'connecting' | 'polling' | 'error'
-  lastError?: string
-  lastPollAt?: number
-  inFlightCount: number
+export type Guard = () => void
+
+export function record(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const proto: unknown = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return null
+  return value as Record<string, unknown>
 }
 
-export interface BridgeActivityItem {
-  id: string
-  timestamp: number
-  direction: 'tg->orca' | 'orca->tg' | 'group' | 'system'
-  botName: string
-  chatLabel: string
-  summary: string
-  status: 'ok' | 'pending' | 'error'
+export function exact(value: unknown, keys: readonly string[]): Record<string, unknown> {
+  const object = record(value)
+  if (!object || Reflect.ownKeys(object).length !== keys.length) fail('invalid_input')
+  for (const key of keys) {
+    if (!Object.hasOwn(object, key)) fail('invalid_input')
+  }
+  return object
 }
 
-export interface BridgeSettings {
-  language: PluginLanguage
-  autoStart: boolean
-  apiBaseUrl: string
-  proxyUrl: string
-  pollTimeoutSec: number
-  orcaSyncIntervalSec: number
-  replyTimeoutSec: number
-  defaultGroupMode: GroupMode
-  maxBotHops: number
-  mirrorUserFromOrca: boolean
-  orcaCliPath: string
-}
-
-export interface SyncWatermark {
-  chatId: string
-  lastEntryHash: string | null
-  entryCount: number
-  initializedAt: number
-  updatedAt: number
-}
-
-export interface BridgeSnapshot {
-  running: boolean
-  orcaBots: OrcaBotInfo[]
-  bindings: BotBinding[]
-  groups: GroupConfig[]
-  access: AccessControlConfig
-  statuses: Record<string, BotRuntimeStatus>
-  activity: BridgeActivityItem[]
-  settings: BridgeSettings
-  lastError: string | null
-}
-
-export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
-  language: 'auto',
-  autoStart: true,
-  apiBaseUrl: 'https://api.telegram.org',
-  proxyUrl: '',
-  pollTimeoutSec: 25,
-  orcaSyncIntervalSec: 5,
-  replyTimeoutSec: 300,
-  defaultGroupMode: 'mention',
-  maxBotHops: 3,
-  mirrorUserFromOrca: true,
-  orcaCliPath: ''
+export function languageOf(value: unknown): Language {
+  return value === 'en' || value === 'zh' ? value : DEFAULT_LANGUAGE
 }

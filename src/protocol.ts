@@ -1,94 +1,35 @@
-// Shared typed panel <-> worker RPC contract for Telegram Bridge.
+import type { Agent, BindingCard, Language, Preview, Result, Snapshot } from './types'
 
-import type {
-  AccessControlConfig,
-  BotBinding,
-  BridgeActivityItem,
-  BridgeSnapshot,
-  ChatTargetMode,
-  GroupConfig,
-  GroupMode,
-  OrcaBotInfo,
-  OrcaChatInfo,
-  PluginLanguage
-} from './types'
-
-export {}
+type Id = { id: string }
+type Run = Id & { revision: string }
+type Switch = Run & { on: boolean }
+type Reply<T = null> = { output: Result<T> }
+type Request<In, Out = null> = { input: In; output: Result<Out> }
 
 declare module 'orca' {
   interface PluginRequests {
-    'bridge.getState': { output: BridgeSnapshot }
-    'bridge.refreshBots': { output: OrcaBotInfo[] }
-    'bridge.listBotChats': { input: { orcaBotName: string }; output: OrcaChatInfo[] }
-    'bridge.start': { output: BridgeSnapshot }
-    'bridge.stop': { output: BridgeSnapshot }
-    'bridge.syncNow': { output: { forwardedCount: number } }
-    'bridge.saveBinding': {
-      input: {
-        id?: string
-        orcaBotId: string
-        orcaBotName: string
-        orcaAgent?: string
-        token?: string
-        enabled?: boolean
-        chatTargetMode?: ChatTargetMode
-        targetChatId?: string | null
-        dmTelegramChatId?: number | null
-        mirrorOrcaToTelegram?: boolean
-      }
-      output: BotBinding
-    }
-    'bridge.deleteBinding': { input: { bindingId: string }; output: { ok: boolean } }
-    'bridge.testBinding': {
-      input: { bindingId: string }
-      output: { ok: boolean; username: string | null; firstName: string | null }
-    }
-    'bridge.saveGroup': {
-      input: {
-        chatId: number
-        title?: string
-        type?: 'group' | 'supergroup'
-        enabled?: boolean
-        mode?: GroupMode
-        leadBindingId?: string | null
-        memberBindingIds?: string[]
-        allowBotToBotMentions?: boolean
-        maxBotHops?: number
-        mirrorOrcaToTelegram?: boolean
-      }
-      output: GroupConfig
-    }
-    'bridge.deleteGroup': { input: { chatId: number }; output: { ok: boolean } }
-    'bridge.generatePairingCode': { output: { code: string } }
-    'bridge.updateAccess': {
-      input: {
-        allowedUserIds?: number[]
-        allowedGroupIds?: number[]
-        clearPairingCode?: boolean
-      }
-      output: AccessControlConfig
-    }
-    'bridge.sendManual': {
-      input: { bindingId: string; telegramChatId: number; text: string }
-      output: { ok: boolean; messageIds: number[] }
-    }
-    'bridge.setLanguage': {
-      input: { language: PluginLanguage }
-      output: BridgeSnapshot
-    }
-    'bridge.switchChat': {
-      input: {
-        bindingId: string
-        mode: 'home' | 'dedicated' | 'new'
-        chatId?: string | null
-        chatTitle?: string | null
-      }
-      output: BotBinding
-    }
+    'private.state': Reply<Snapshot>
+    'private.preflight': Reply
+    'private.resolveBot': Request<{ bot: string; folder: string; agent: Agent }, { selection: string; bot: string; folder: string; agent: Agent }>
+    'private.bind': Request<{ selection: string; ownerId: string; token: string }, Id>
+    'private.review': Request<Id, BindingCard>
+    'private.start': Request<Id & { ticket: string; ownerId: string }>
+    'private.stop': Request<Id>
+    'private.revoke': Request<Id>
+    'private.stopAll': Reply
+    'private.resetChat': Request<Run>
+    'private.setSync': Request<Switch>
+    'private.setMirror': Request<Switch>
+    'private.setUpload': Request<Switch>
+    'private.syncNow': Request<Run>
+    'private.sendText': Request<Run & { text: string }>
+    'private.prepareFile': Request<Run & { name: string }, Preview>
+    'private.confirmFile': Request<{ ticket: string }>
+    'private.cancelFile': Request<{ ticket: string }>
+    'private.setLanguage': Request<{ language: Language }>
   }
 
   interface PluginPanelEvents {
-    'bridge.stateChanged': BridgeSnapshot
-    'bridge.activity': BridgeActivityItem
+    'private.changed': Snapshot
   }
 }

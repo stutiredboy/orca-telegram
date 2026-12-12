@@ -1,38 +1,56 @@
-// Minimal ambient declarations for Node.js built-ins used in the trusted-worker runtime.
-// Orca's generated .orca/types/tsconfig.json omits @types/node so plugins stay dependency-free.
-
+// Node APIs used by the component-free trusted worker. No runtime dependencies.
 declare const process: {
   readonly env: Record<string, string | undefined>
+  readonly execArgv: readonly string[]
   readonly platform: string
+  readonly pid: number
+  readonly ppid: number
+  readonly connected?: boolean
+  getuid(): number
+  geteuid(): number
+  on(event: 'disconnect', listener: () => void): void
+  removeListener(event: 'disconnect', listener: () => void): void
 }
 
 interface Buffer extends Uint8Array {
-  toString(encoding?: string, start?: number, end?: number): string
-  indexOf(value: string | Uint8Array | number, byteOffset?: number): number
+  toString(encoding?: string): string
   subarray(start?: number, end?: number): Buffer
-  readUIntBE(offset: number, byteLength: number): number
 }
-
 declare const Buffer: {
-  from(input: string, encoding?: string): Buffer
-  from(input: Uint8Array | ArrayBuffer | number[]): Buffer
+  from(input: string | Uint8Array | ArrayBuffer | number[], encoding?: string): Buffer
+  alloc(size: number): Buffer
   concat(list: readonly Uint8Array[], totalLength?: number): Buffer
+  byteLength(value: string): number
 }
 
 declare module 'node:child_process' {
-  export interface ExecFileOptions {
-    cwd?: string
-    env?: Record<string, string | undefined>
-    timeout?: number
-    maxBuffer?: number
-    signal?: AbortSignal
+  interface Input {
+    end(input?: string): void
+    destroy(): void
+    on(event: 'error', listener: () => void): void
   }
+  interface Output {
+    on(event: 'data', listener: (chunk: Buffer) => void): void
+  }
+  export interface ChildProcess {
+    readonly connected: boolean
+    readonly stdin: Input
+    readonly stdout: Output
+    readonly stderr: Output
+    on(event: 'message', listener: (message: unknown) => void): void
+    on(event: 'error', listener: () => void): void
+    on(event: 'close', listener: (code: number | null) => void): void
+    send(message: object, callback: (error: Error | null) => void): void
+    kill(signal?: 'SIGKILL' | 'SIGTERM'): void
+  }
+  export function spawn(program: string, args: readonly string[], options: {
+    shell: false; cwd: string; env: Record<string, string>; stdio: readonly string[]
+  }): ChildProcess
   export function execFile(
-    file: string,
-    args: readonly string[],
-    options: ExecFileOptions,
-    callback: (error: (Error & { code?: number | string; stdout?: string; stderr?: string }) | null, stdout: string, stderr: string) => void
-  ): { kill(signal?: string): void }
+    file: string, args: readonly string[],
+    options: { cwd: string; env: Record<string, string>; timeout: number; maxBuffer: number; signal?: AbortSignal },
+    callback: (error: Error | null, stdout: string) => void
+  ): ChildProcess
 }
 
 declare module 'node:crypto' {
@@ -43,73 +61,61 @@ declare module 'node:crypto' {
   export function randomUUID(): string
 }
 
+declare module 'node:fs' {
+  export const constants: { O_RDONLY: number; O_NONBLOCK: number }
+}
+
 declare module 'node:fs/promises' {
-  export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
+  export interface BigStat {
+    dev: bigint; ino: bigint; uid: bigint; mode: bigint; nlink: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint
+    isDirectory(): boolean
+    isFile(): boolean
+  }
+  export interface FileHandle {
+    stat(options: { bigint: true }): Promise<BigStat>
+    read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>
+    close(): Promise<void>
+  }
+  export function lstat(path: string, options?: { bigint: true }): Promise<BigStat>
+  export function realpath(path: string): Promise<string>
   export function readFile(path: string): Promise<Buffer>
-  export function readFile(path: string, encoding: 'utf8'): Promise<string>
-  export function writeFile(path: string, data: string | Uint8Array): Promise<void>
-  export function stat(path: string): Promise<{ size: number; isFile(): boolean }>
-  export function access(path: string): Promise<void>
-  export function readdir(path: string): Promise<string[]>
+  export function open(path: string, flags: number): Promise<FileHandle>
+  export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>
+  export function mkdtemp(prefix: string): Promise<string>
+  export function writeFile(path: string, body: string | Uint8Array, options?: { mode?: number }): Promise<void>
+  export function rm(path: string, options: { recursive: boolean; force: boolean }): Promise<void>
+  export function symlink(target: string, path: string): Promise<void>
+  export function link(from: string, to: string): Promise<void>
+  export function rename(from: string, to: string): Promise<void>
+  export function chmod(path: string, mode: number): Promise<void>
 }
 
 declare module 'node:os' {
-  export function homedir(): string
+  export function userInfo(): { uid: number; homedir: string }
+  export function tmpdir(): string
 }
 
 declare module 'node:path' {
   export function join(...paths: string[]): string
-  export function basename(path: string): string
-  export function extname(path: string): string
-  export function dirname(path: string): string
-}
-
-declare module 'node:http' {
-  export interface IncomingMessage {
-    statusCode?: number
-    statusMessage?: string
-    headers: Record<string, string | string[] | undefined>
-    on(event: 'data', listener: (chunk: Buffer) => void): this
-    on(event: 'end', listener: () => void): this
-    on(event: 'error', listener: (err: Error) => void): this
-  }
-  export interface ClientRequest {
-    on(event: 'connect', listener: (res: IncomingMessage, socket: unknown) => void): this
-    on(event: 'error', listener: (err: Error) => void): this
-    on(event: 'timeout', listener: () => void): this
-    write(chunk: string | Uint8Array): void
-    end(): void
-    destroy(error?: Error): void
-  }
-  export interface RequestOptions {
-    host?: string
-    hostname?: string
-    port?: number | string
-    method?: string
-    path?: string
-    headers?: Record<string, string | number>
-    timeout?: number
-    agent?: unknown
-  }
-  export function request(
-    options: RequestOptions,
-    callback?: (res: IncomingMessage) => void
-  ): ClientRequest
+  export function resolve(...paths: string[]): string
 }
 
 declare module 'node:https' {
-  import type { ClientRequest, IncomingMessage, RequestOptions } from 'node:http'
-  export interface HttpsRequestOptions extends RequestOptions {
-    socket?: unknown
-    servername?: string
-    createConnection?: () => unknown
+  export interface IncomingMessage {
+    statusCode?: number
+    headers: Record<string, string | string[] | undefined>
+    on(event: 'data', listener: (chunk: Buffer) => void): this
+    on(event: 'end' | 'aborted' | 'error', listener: () => void): this
+    destroy(): void
   }
-  export function request(
-    options: HttpsRequestOptions,
-    callback?: (res: IncomingMessage) => void
-  ): ClientRequest
-}
-
-declare module 'node:tls' {
-  export function connect(options: { socket: unknown; servername: string }): unknown
+  export interface ClientRequest {
+    on(event: 'error', listener: () => void): this
+    end(body: Uint8Array): void
+    destroy(): void
+  }
+  export interface HttpsRequestOptions {
+    protocol: 'https:'; hostname: string; port: number; servername: string; path: string
+    method: 'POST'; agent: false; rejectUnauthorized: true; headers: Record<string, string | number>
+  }
+  export function request(options: HttpsRequestOptions, callback: (response: IncomingMessage) => void): ClientRequest
 }

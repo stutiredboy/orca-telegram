@@ -1,163 +1,165 @@
-// Orca trusted-worker entrypoint for Telegram Bridge.
-// Loaded directly by Orca without a build step.
-
-import type { OrcaWorkerApi } from 'orca/worker'
-import type { BridgeEngineDeps } from './bridge-engine'
-import { BridgeEngine } from './bridge-engine'
+import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
+import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
+import { BridgeEngine, type BridgeDeps } from './bridge-engine'
+import { VerifiedCli } from './cli-transport'
+import { LocalOrca } from './orca-cli'
+import { parseAgent, parseBot, parseFolder, slotId } from './private-state'
+import { HttpTelegramClient } from './telegram-api'
+import { ownerId, textInput, tokenBotId } from './telegram-input'
+import { codeOf, exact, fail, type Language } from './types'
 import './protocol'
 
-let activeEngine: BridgeEngine | null = null
-let testDepsOverride: BridgeEngineDeps | null = null
+const PANEL = 'telegram-private'
+type Caller = { panel: string; signal: AbortSignal }
 
-/** Test helper: inject mock Telegram/Orca adapters before calling mountWorker(). */
-export function setWorkerDepsForTest(deps: BridgeEngineDeps | null): void {
-  testDepsOverride = deps
+function panelOf(context: PanelRequestContext): Caller {
+  if (context.panel.surface !== 'panel' || context.panel.contributionId !== PANEL ||
+      typeof context.panel.id !== 'string' || !context.panel.id || context.signal.aborted) fail('denied')
+  return { panel: context.panel.id, signal: context.signal }
 }
 
-/** Test helper: access the active BridgeEngine instance for driving synthetic Telegram updates. */
-export function getActiveEngineForTest(): BridgeEngine | null {
-  return activeEngine
+function noInput(input: unknown): void {
+  if (input !== null && input !== undefined) fail('invalid_input')
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
-  const engine = new BridgeEngine(orca, testDepsOverride ?? undefined)
-  activeEngine = engine
-
-  const ready = engine.init()
-
-  // Panel RPC handlers
-  orca.panels.handle('bridge.getState', async () => {
-    await ready
-    return engine.getSnapshot()
-  })
-
-  orca.panels.handle('bridge.refreshBots', async () => {
-    await ready
-    return engine.refreshOrcaBots()
-  })
-
-  orca.panels.handle('bridge.listBotChats', async ({ orcaBotName }) => {
-    await ready
-    return engine.listBotChats(orcaBotName)
-  })
-
-  orca.panels.handle('bridge.start', async () => {
-    await ready
-    await engine.startAll()
-    return engine.getSnapshot()
-  })
-
-  orca.panels.handle('bridge.stop', async () => {
-    await ready
-    await engine.stopAll()
-    return engine.getSnapshot()
-  })
-
-  orca.panels.handle('bridge.syncNow', async () => {
-    await ready
-    return engine.syncAllOrcaChats()
-  })
-
-  orca.panels.handle('bridge.saveBinding', async (input) => {
-    await ready
-    return engine.saveBinding(input)
-  })
-
-  orca.panels.handle('bridge.deleteBinding', async ({ bindingId }) => {
-    await ready
-    await engine.deleteBinding(bindingId)
-    return { ok: true }
-  })
-
-  orca.panels.handle('bridge.testBinding', async ({ bindingId }) => {
-    await ready
-    return engine.testBinding(bindingId)
-  })
-
-  orca.panels.handle('bridge.saveGroup', async (input) => {
-    await ready
-    return engine.saveGroup(input)
-  })
-
-  orca.panels.handle('bridge.deleteGroup', async ({ chatId }) => {
-    await ready
-    await engine.deleteGroup(chatId)
-    return { ok: true }
-  })
-
-  orca.panels.handle('bridge.generatePairingCode', async () => {
-    await ready
-    const code = await engine.generatePairingCode()
-    return { code }
-  })
-
-  orca.panels.handle('bridge.updateAccess', async (input) => {
-    await ready
-    return engine.updateAccess(input)
-  })
-
-  orca.panels.handle('bridge.sendManual', async (input) => {
-    await ready
-    return engine.sendManualMessage(input)
-  })
-
-  orca.panels.handle('bridge.setLanguage', async ({ language }) => {
-    await ready
-    return engine.setLanguage(language)
-  })
-
-  orca.panels.handle('bridge.switchChat', async (input) => {
-    await ready
-    return engine.switchBindingChat(input)
-  })
-
-  // Command palette / status bar commands
-  orca.commands.register('telegram-bridge.toggle', async () => {
-    await ready
-    const isRunning = await engine.toggleRunning()
-    return isRunning ? 'Telegram Bridge started.' : 'Telegram Bridge stopped.'
-  })
-
-  orca.commands.register('telegram-bridge.start', async () => {
-    await ready
-    await engine.startAll()
-    return 'Telegram Bridge started.'
-  })
-
-  orca.commands.register('telegram-bridge.stop', async () => {
-    await ready
-    await engine.stopAll()
-    return 'Telegram Bridge stopped.'
-  })
-
-  orca.commands.register('telegram-bridge.sync', async () => {
-    await ready
-    const res = await engine.syncAllOrcaChats()
-    return `Synced ${res.forwardedCount} message(s) from Orca to Telegram.`
-  })
-
-  orca.commands.register('telegram-bridge.refreshBots', async () => {
-    await ready
-    const bots = await engine.refreshOrcaBots()
-    return `Discovered ${bots.length} Orca bot(s).`
-  })
-
-  // Listen to Orca agent status updates to trigger immediate Orca -> Telegram sync
-  orca.events.on('agent.status.changed', async (payload) => {
-    await ready
-    await engine.onAgentStatusChanged(payload)
-  })
-
-  // Reload runtime settings when changed in Orca Settings
-  orca.settings.onDidChange(() => {
-    void ready.then(() => engine.reloadSettings())
-  })
+function ticket(value: unknown): string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{32}(?![\s\S])/u.test(value)) fail('invalid_input')
+  return value
 }
 
-export async function deactivate(): Promise<void> {
-  if (activeEngine) {
-    const engine = activeEngine
-    activeEngine = null
-    await engine.dispose()
+function readOwner(value: unknown): string {
+  return ownerId(value) ?? fail('invalid_input')
+}
+
+function str(value: unknown, max: number): string {
+  if (typeof value !== 'string' || !value.length || value.length > max) fail('invalid_input')
+  return value
+}
+
+function lang(value: unknown): Language {
+  if (value !== 'auto' && value !== 'en' && value !== 'zh') fail('invalid_input')
+  return value
+}
+
+export function createWorker(dependencies?: BridgeDeps) {
+  let engine: BridgeEngine | undefined
+  let disconnect: (() => void) | undefined
+
+  function activate(orca: OrcaWorkerApi): Promise<void> {
+    const retired = new Set<string>()
+    const cli = new VerifiedCli(process.ppid, () => active.pulse(), () => active.invalidate())
+    const active: BridgeEngine = new BridgeEngine(orca, dependencies ?? {
+      telegram: new HttpTelegramClient(), orca: new LocalOrca(cli, retired, new Set()), retired
+    })
+    engine = active
+    disconnect = () => active.invalidate()
+    process.on('disconnect', disconnect)
+    const ready = active.init()
+    const register = <K extends keyof PluginRequests>(
+      name: K,
+      run: (input: PluginRequestInput<K>, caller: Caller) => unknown | Promise<unknown>,
+      immediate = false
+    ) => {
+      orca.panels.handle(name, async (input, context) => {
+        try {
+          const caller = panelOf(context)
+          if (!immediate) await ready
+          if (caller.signal.aborted) fail('stopped')
+          const value = await run(input, caller)
+          if (caller.signal.aborted) fail('stopped')
+          return { ok: true, value: value ?? null } as PluginRequestOutput<K>
+        } catch (error) {
+          return { ok: false, code: codeOf(error, 'storage_failed') } as PluginRequestOutput<K>
+        }
+      })
+    }
+
+    register('private.state', (input) => {
+      noInput(input)
+      return active.state()
+    })
+    register('private.preflight', (input, caller) => {
+      noInput(input)
+      return active.preflight(caller)
+    })
+    register('private.resolveBot', (input, caller) => {
+      const value = exact(input, ['bot', 'folder', 'agent'])
+      return active.resolveBot(parseBot(value.bot), parseFolder(value.folder), parseAgent(value.agent), caller)
+    })
+    register('private.bind', (input, caller) => {
+      const value = exact(input, ['selection', 'ownerId', 'token'])
+      const token = str(value.token, 145)
+      if (!tokenBotId(token)) fail('invalid_input')
+      return active.bind(ticket(value.selection), readOwner(value.ownerId), token, caller)
+    })
+    register('private.review', (input, caller) => active.review(slotId(exact(input, ['id']).id), caller))
+    register('private.start', (input, caller) => {
+      const value = exact(input, ['id', 'ticket', 'ownerId'])
+      return active.start(slotId(value.id), ticket(value.ticket), readOwner(value.ownerId), caller)
+    })
+    register('private.stop', (input) => active.stop(slotId(exact(input, ['id']).id)), true)
+    register('private.revoke', async (input) => {
+      const id = slotId(exact(input, ['id']).id)
+      active.stop(id)
+      await ready
+      await active.revoke(id)
+    }, true)
+    register('private.stopAll', (input) => {
+      noInput(input)
+      active.stopAll()
+    }, true)
+    register('private.resetChat', (input, caller) => {
+      const value = exact(input, ['id', 'revision'])
+      return active.resetChat(slotId(value.id), ticket(value.revision), caller)
+    })
+    for (const [request, flag] of [
+      ['private.setSync', 'sync'], ['private.setMirror', 'mirror'], ['private.setUpload', 'upload']
+    ] as const) {
+      register(request, (input, caller) => {
+        const value = exact(input, ['id', 'revision', 'on'])
+        if (typeof value.on !== 'boolean') fail('invalid_input')
+        return active.setFlag(slotId(value.id), ticket(value.revision), flag, value.on, caller)
+      })
+    }
+    register('private.syncNow', (input, caller) => {
+      const value = exact(input, ['id', 'revision'])
+      return active.syncNow(slotId(value.id), ticket(value.revision), caller)
+    })
+    register('private.sendText', (input, caller) => {
+      const value = exact(input, ['id', 'revision', 'text'])
+      const text = textInput(value.text)
+      if (!text) fail('invalid_input')
+      return active.sendText(slotId(value.id), ticket(value.revision), text, caller)
+    })
+    register('private.prepareFile', (input, caller) => {
+      const value = exact(input, ['id', 'revision', 'name'])
+      return active.prepareFile(slotId(value.id), ticket(value.revision), str(value.name, 120), caller)
+    })
+    register('private.confirmFile', (input, caller) => active.confirmFile(ticket(exact(input, ['ticket']).ticket), caller))
+    register('private.cancelFile', (input, caller) => active.cancelFile(ticket(exact(input, ['ticket']).ticket), caller), true)
+    register('private.setLanguage', (input) => active.setLanguage(lang(exact(input, ['language']).language)))
+    orca.commands.register('telegram-private.stop', (args, context) => {
+      if ((args !== undefined && args !== null) || context.signal.aborted) return 'invalid_input'
+      active.stopAll()
+      return 'stopped'
+    })
+    orca.storage.onDidChange(({ key }) => active.indexChanged(key))
+    orca.settings.onDidChange(({ key }) => {
+      if (key === 'language') void ready.then(() => active.refreshLanguage()).catch(() => {})
+    })
+    return ready
   }
+
+  function deactivate(): void {
+    engine?.dispose()
+    engine = undefined
+    if (disconnect) process.removeListener('disconnect', disconnect)
+    disconnect = undefined
+  }
+
+  return { default: activate, deactivate }
 }
+
+const production = createWorker()
+export default production.default
+export const deactivate = production.deactivate

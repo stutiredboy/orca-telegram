@@ -1,116 +1,50 @@
 {
   "manifestVersion": 2,
-  "id": "telegram-bridge",
-  "name": "Telegram Bridge",
-  "version": "0.2.1",
-  "description": "Bind each Orca bot to its own Telegram bot, host multi-bot Telegram group chats, and sync conversations bidirectionally.",
-  "icon": "assets/icon.png",
-  "cover": {
-    "path": "assets/cover.jpg",
-    "alt": "Telegram Bridge for Orca — bind local Orca bots to Telegram, collaborate in multi-bot groups, and control sessions via /menu"
-  },
-  "screenshots": [
-    {
-      "path": "assets/marketplace/01-overview.jpg",
-      "alt": "Three-step overview showing Orca sidebar bot bindings, multi-bot Telegram group collaboration, and interactive /menu inline buttons",
-      "caption": "Bind each Orca bot to Telegram, host multi-bot group chats, and control everything with /menu",
-      "theme": "dark"
-    },
-    {
-      "path": "assets/marketplace/02-group-bus.jpg",
-      "alt": "Side-by-side comparison of Telegram group chat and Orca desktop showing Local Group Bus sharing cross-bot context",
-      "caption": "Local Group Bus breaks Telegram's bot-to-bot blindness by sharing live group context across bots",
-      "theme": "dark"
-    },
-    {
-      "path": "assets/marketplace/03-menu-markdown.jpg",
-      "alt": "Orca group routing controls, Telegram /menu button dashboard, and rich Telegram HTML Markdown with card-style tables",
-      "caption": "Group routing modes, interactive /menu controls, and mobile-friendly card-style Markdown tables",
-      "theme": "dark"
-    }
-  ],
+  "id": "telegram-private",
+  "name": "Telegram Private",
+  "version": "1.0.0",
+  "description": "A local bridge between dedicated Orca chats and the Telegram owner’s private chat.",
   "author": {
-    "name": "DeaglePC",
-    "url": "https://github.com/DeaglePC"
+    "name": "DeaglePC"
   },
-  "repository": "https://github.com/DeaglePC/orca-telegram",
-  "homepage": "https://github.com/DeaglePC/orca-telegram",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.259"
+    "orca": ">=1.4.308"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.ts",
   "capabilities": [
     {
+      "kind": "settings:own"
+    },
+    {
       "kind": "storage:own"
     },
     {
       "kind": "secrets:own"
-    },
-    {
-      "kind": "settings:own"
-    },
-    {
-      "kind": "agent:read"
-    },
-    {
-      "kind": "notifications:show"
     }
   ],
   "contributes": {
     "panels": [
       {
-        "id": "telegram-bridge",
-        "title": "Telegram Bridge",
+        "id": "telegram-private",
+        "title": "Telegram Private",
         "icon": "bot",
         "entry": "src/panel.tsx",
         "ui": "components"
       }
     ],
-    "statusBarItems": [
-      {
-        "id": "bridge-status",
-        "text": "TG: Idle",
-        "icon": "bot",
-        "tone": "neutral",
-        "tooltip": "Telegram Bridge — click to start or stop",
-        "command": "telegram-bridge.toggle"
-      }
-    ],
     "commands": [
       {
-        "id": "telegram-bridge.toggle",
-        "title": "Telegram Bridge: Start / Stop"
-      },
-      {
-        "id": "telegram-bridge.start",
-        "title": "Telegram Bridge: Start All Bots"
-      },
-      {
-        "id": "telegram-bridge.stop",
-        "title": "Telegram Bridge: Stop All Bots"
-      },
-      {
-        "id": "telegram-bridge.sync",
-        "title": "Telegram Bridge: Sync Orca Messages to Telegram Now"
-      },
-      {
-        "id": "telegram-bridge.refreshBots",
-        "title": "Telegram Bridge: Refresh Orca Bots"
-      }
-    ],
-    "events": [
-      {
-        "on": "agent.status.changed"
+        "id": "telegram-private.stop",
+        "title": "Telegram Private: Stop All Bindings"
       }
     ],
     "settings": [
       {
         "key": "language",
         "title": "Language / 界面语言",
-        "description": "UI and Telegram bot reply language. Auto follows Orca's UI locale.",
         "type": "string",
         "default": "auto",
         "enum": [
@@ -119,101 +53,10 @@
           "zh"
         ],
         "enumLabels": [
-          "Auto (Follow Orca)",
+          "Auto (Orca)",
           "English",
           "简体中文"
         ]
-      },
-      {
-        "key": "autoStart",
-        "title": "Auto-start polling",
-        "description": "Automatically start Telegram long-polling for enabled bot bindings when the plugin loads.",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "apiBaseUrl",
-        "title": "Telegram API Base URL",
-        "description": "Default is https://api.telegram.org. Change if using a custom Telegram Bot API reverse proxy.",
-        "type": "string",
-        "default": "https://api.telegram.org",
-        "placeholder": "https://api.telegram.org"
-      },
-      {
-        "key": "proxyUrl",
-        "title": "HTTP/HTTPS Proxy URL",
-        "description": "Optional HTTP proxy for Telegram API requests (e.g. http://127.0.0.1:7890). Leave blank to use HTTPS_PROXY / direct.",
-        "type": "string",
-        "default": "",
-        "placeholder": "http://127.0.0.1:7890"
-      },
-      {
-        "key": "pollTimeoutSec",
-        "title": "Long-poll timeout (seconds)",
-        "description": "Telegram getUpdates timeout per request.",
-        "type": "integer",
-        "default": 25,
-        "minimum": 5,
-        "maximum": 50
-      },
-      {
-        "key": "orcaSyncIntervalSec",
-        "title": "Orca → Telegram sync interval (seconds)",
-        "description": "How often to poll bound Orca bot chats for new messages created inside Orca.",
-        "type": "integer",
-        "default": 5,
-        "minimum": 2,
-        "maximum": 60
-      },
-      {
-        "key": "replyTimeoutSec",
-        "title": "Orca reply timeout (seconds)",
-        "description": "Maximum seconds to wait for an Orca bot to finish answering a Telegram message.",
-        "type": "integer",
-        "default": 300,
-        "minimum": 30,
-        "maximum": 600
-      },
-      {
-        "key": "defaultGroupMode",
-        "title": "Default group routing mode",
-        "description": "How newly discovered Telegram groups route human messages to bound Orca bots.",
-        "type": "string",
-        "default": "mention",
-        "enum": [
-          "mention",
-          "lead",
-          "broadcast"
-        ],
-        "enumLabels": [
-          "@Mention / Reply only",
-          "Lead Bot (+ @Mention)",
-          "Broadcast to all bots"
-        ]
-      },
-      {
-        "key": "maxBotHops",
-        "title": "Max bot-to-bot hops per turn",
-        "description": "Maximum consecutive @mention handoffs between bots in a Telegram group before stopping to prevent loops.",
-        "type": "integer",
-        "default": 3,
-        "minimum": 0,
-        "maximum": 8
-      },
-      {
-        "key": "mirrorUserFromOrca",
-        "title": "Mirror Orca user prompts to Telegram",
-        "description": "When bidirectional sync is on, also forward prompts you typed in Orca (labeled [Orca]) before the bot reply.",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "orcaCliPath",
-        "title": "Custom Orca CLI executable",
-        "description": "Optional path to the orca binary. Leave blank to auto-detect ORCA_CLI_COMMAND or `orca`.",
-        "type": "string",
-        "default": "",
-        "placeholder": "/usr/local/bin/orca"
       }
     ]
   }
