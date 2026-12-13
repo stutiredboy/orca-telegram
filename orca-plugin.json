@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "telegram-private",
   "name": "Telegram Private",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "A local bridge between dedicated Orca chats and the Telegram owner’s private chat.",
   "author": {
     "name": "DeaglePC"

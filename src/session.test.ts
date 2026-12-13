@@ -42,15 +42,21 @@ test('reply proof rejects missing user, concurrency, in-flight tools and multipl
 test('agent read accepts a successful empty page and rejects malformed or incomplete pages', () => {
   const wire = { orcaSessionId: id, kind: 'chat', source: 'chat', agent: 'codex', limited: false, entries: [] }
   assert.deepEqual(parsePage(wire, id, 'codex'), empty)
+  assert.deepEqual(parsePage({ ...wire, truncated: false, hasMore: false }, id, 'codex'), empty)
   for (const value of [
     { ...wire, limited: true }, { ...wire, limited: undefined }, { ...wire, source: 'transcript' },
     { ...wire, orcaSessionId: 'other' }, { ...wire, agent: 'claude' }, { ...wire, entries: undefined },
+    { ...wire, truncated: true }, { ...wire, hasMore: true, nextCursor: 'synthetic-cursor' },
+    { ...wire, partial: true, missingPages: 1 }, { ...wire, error: { code: 'synthetic-fault' } },
     { ...wire, entries: [{ ...msg('assistant', 'shortened'), shortened: true }] },
     { ...wire, entries: [{ ...msg('assistant', 'with tools'), tools: [] }] },
     { ...wire, entries: [{ kind: 'approval', text: 'Pending', pending: true }] }
   ]) assert.throws(() => parsePage(value, id, 'codex'))
   assert.equal(sessionId('orca_session_id:' + id), id)
   assert.throws(() => sessionId('orca_session_id:orca_session_id:' + id))
+  const group = 'bot-group-member-10000000-0000-4000-8000-000000000031'
+  assert.throws(() => sessionId(group))
+  assert.throws(() => sessionId('orca_session_id:' + group))
 })
 
 test('admission and wait prove the same submitted, successful, exclusive request', () => {
@@ -80,7 +86,7 @@ test('dedicated CLI adapter creates, checks and reuses only its own fresh struct
   await mkdir(path, { recursive: true })
   const authority: DesktopAuthority = { home, uid: process.getuid(), ino: '1', dev: '1', desktopPid: 2,
     runtimeId: 'fixture-runtime', release: '1.4.308' }
-  const target = { bot: 'Example', name: 'Example', folder: 'fixture', folderKey: 'folder:fixture', agent: 'codex' as const }
+  const target = { bot: 'fixture-id', name: 'Example', folder: 'fixture', folderKey: 'folder:fixture', agent: 'codex' as const }
   const signal = new AbortController().signal
   const guard = () => {}
   let mode = 'positive'
@@ -92,12 +98,17 @@ test('dedicated CLI adapter creates, checks and reuses only its own fresh struct
     async preflight() { return authority }, async verify() {},
     async invokeLocal(_authority, method, values, _signal, _guard, authorizeInput) {
       switch (method) {
-        case 'worktree': return reply({ id: target.folderKey, path, environment: 'local', hostId: 'local', createdWithAgent: 'codex' })
-        case 'chats': return reply({ bot: target.bot, chats: created || mode === 'old-id' ?
-          [{ id, home: mode === 'home', closed: mode === 'closed' }] : [] })
+        case 'target': return reply(target)
+        case 'worktree': return reply({ id: target.folderKey, path, environment: 'local', hostId: 'local',
+          displayName: target.name, botOwned: true })
+        case 'chats': return reply({ bot: target.name, chats: created || mode === 'old-id' ?
+          [{ id, home: mode === 'home', closed: mode === 'closed' }] : [],
+          ...(mode === 'truncated-members' ? { truncated: true } : {}) })
         case 'launch':
           assert.equal(values.folderKey, target.folderKey)
           assert.equal(Object.hasOwn(values, 'text'), false)
+          assert.ok(authorizeInput)
+          ;(await authorizeInput())()
           created = true
           return reply({ kind: mode === 'terminal' ? 'terminal' : 'structured', sessionId: id,
             worktreeId: mode === 'wrong-folder' ? 'folder:other' : target.folderKey })
@@ -124,23 +135,24 @@ test('dedicated CLI adapter creates, checks and reuses only its own fresh struct
   }
   const adapter = () => new LocalOrca(cli, new Set(), new Set())
   try {
-    for (const refused of ['old-id', 'home', 'closed', 'terminal', 'wrong-folder', 'wrong-host', 'limited']) {
+    const proof = await adapter().resolve(target.name, target.folder, target.agent, authority, signal, guard)
+    for (const refused of ['old-id', 'home', 'closed', 'terminal', 'wrong-folder', 'wrong-host', 'limited', 'truncated-members']) {
       mode = refused
       created = false
-      await assert.rejects(() => adapter().createEmpty(target, authority, signal, guard))
+      await assert.rejects(() => adapter().createEmpty(proof, authority, signal, guard, async () => guard))
       assert.equal(sends, 0)
     }
     mode = 'positive'
     created = false
     const valid = adapter()
-    const session = await valid.createEmpty(target, authority, signal, guard)
-    await assert.rejects(() => valid.send(target, session, empty, 'Same question', authority, signal, guard,
+    const session = await valid.createEmpty(proof, authority, signal, guard, async () => guard)
+    await assert.rejects(() => valid.send(proof, session, empty, 'Same question', authority, signal, guard,
       async () => fail('stopped')), /stopped/)
     assert.equal(sends, 0)
     const nonces = new Set<string>()
     for (const count of [1, 2]) {
-      const before = await valid.page(target, session, authority, signal, guard)
-      const result = await valid.send(target, session, before, 'Same question', authority, signal, guard,
+      const before = await valid.page(proof, session, authority, signal, guard)
+      const result = await valid.send(proof, session, before, 'Same question', authority, signal, guard,
         async (nonce) => () => { nonces.add(nonce) })
       assert.equal(result.reply, 'Confirmed ' + count)
       session.last = fingerprints(result.final)
@@ -149,25 +161,25 @@ test('dedicated CLI adapter creates, checks and reuses only its own fresh struct
     assert.equal(nonces.size, 2)
     const authorize = async (nonce: string) => () => { nonces.add(nonce) }
     for (let count = 3; count <= 50; count++) {
-      const previous = await valid.page(target, session, authority, signal, guard)
-      const result = await valid.send(target, session, previous, 'Same question', authority, signal, guard, authorize)
+      const previous = await valid.page(proof, session, authority, signal, guard)
+      const result = await valid.send(proof, session, previous, 'Same question', authority, signal, guard, authorize)
       assert.equal(result.reply, 'Confirmed ' + count)
       session.last = fingerprints(result.final)
     }
-    const full = await valid.page(target, session, authority, signal, guard)
+    const full = await valid.page(proof, session, authority, signal, guard)
     assert.equal(full.entries.length, 100)
     assert.equal(nonces.size, 50)
-    await assert.rejects(() => valid.send(target, session, full, 'Blocked', authority, signal, guard, authorize), /new_chat_required/)
+    await assert.rejects(() => valid.send(proof, session, full, 'Blocked', authority, signal, guard, authorize), /new_chat_required/)
     assert.equal(sends, 50)
     sequence = [...full.entries, msg('assistant', 'Oversize page')]
-    await assert.rejects(() => valid.page(target, session, authority, signal, guard), /unproven/)
+    await assert.rejects(() => valid.page(proof, session, authority, signal, guard), /unproven/)
     for (const count of [99, 98]) {
       sequence = full.entries.slice(0, count)
-      const shorter = await valid.page(target, session, authority, signal, guard)
+      const shorter = await valid.page(proof, session, authority, signal, guard)
       // Model a newly verified history prefix at a different window occupancy.
       const holder = { ...session, last: fingerprints(shorter) }
       if (count === 98) mode = 'tool-overflow'
-      await assert.rejects(() => valid.send(target, holder, shorter, 'Window boundary', authority, signal, guard, authorize),
+      await assert.rejects(() => valid.send(proof, holder, shorter, 'Window boundary', authority, signal, guard, authorize),
         count === 99 ? /new_chat_required/ : /unproven/)
       assert.equal(sends, count === 99 ? 50 : 51)
     }

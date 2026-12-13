@@ -153,15 +153,26 @@ async function setup(options?: { legacy?: boolean; badIndex?: boolean; home?: st
       },
       async resolve(bot, folder, agent, _, __, guard) {
         guard()
-        return { bot, folder, agent, name: bot, folderKey: 'folder:' + folder }
+        return { target: { bot: 'bot-' + folder, folder, agent, name: bot, folderKey: 'folder:' + folder }, dirStamp: 'fixture' }
       },
-      async createEmpty(target, _, __, guard) {
+      async verifyTarget(target, stamp, _, __, guard) {
         guard()
+        if (target.bot === target.name || (stamp !== undefined && stamp !== 'fixture')) throw new BridgeError('rebind_required')
+        return { target, dirStamp: 'fixture' }
+      },
+      async verifySession(_, session, __, ___, guard) {
+        guard()
+        if (deps.retired.has(session.id)) throw new BridgeError('unproven')
+      },
+      async createEmpty({ target }, _, __, guard, authorizeInput) {
+        guard()
+        const permit = await authorizeInput()
+        permit()
         const id = 'fixture-session-' + ++launches
         pages.set(target.bot, { entries: [], state: undefined })
         return { id, last: [] }
       },
-      async page(target, _, __, ___, guard) {
+      async page({ target }, _, __, ___, guard) {
         guard()
         pageReads++
         const page = pages.get(target.bot)
@@ -171,7 +182,7 @@ async function setup(options?: { legacy?: boolean; badIndex?: boolean; home?: st
         if (hold) await hold.promise
         return page
       },
-      async send(target, _session, before, text, _, __, guard, authorizeInput) {
+      async send({ target }, session, before, text, _, __, guard, authorizeInput) {
         guard()
         beforeInput?.()
         const nonce = 'c'.repeat(31) + ((turnNonces.length + 1) % 16).toString(16)
@@ -182,6 +193,7 @@ async function setup(options?: { legacy?: boolean; badIndex?: boolean; home?: st
         afterInput?.()
         if (held) await held.promise
         guard()
+        session.epoch = 'fixture'
         const reply = replyFor?.(text, nonce) ?? 'Reply ' + text
         const final: Page = { state: 'done', entries: [...before.entries, { kind: 'message', role: 'user', text }] }
         if (appendTool) final.entries.push({ kind: 'tool', name: 'sample', state: 'completed' })
@@ -402,8 +414,8 @@ test('manual text, explicit mirror and confirmed file use only the verified reci
     value(await f.worker.request('private.setSync', { ...await run(), on: true }, caller))
     value(await f.worker.request('private.setMirror', { ...await run(), on: true }, caller))
     value(await f.worker.request('private.syncNow', await run(), caller))
-    const prior = f.pages.get('Example 201')!
-    f.pages.set('Example 201', { ...prior, entries: [...prior.entries, { kind: 'message', role: 'user', text: 'local question' },
+    const prior = f.pages.get('bot-sample-201')!
+    f.pages.set('bot-sample-201', { ...prior, entries: [...prior.entries, { kind: 'message', role: 'user', text: 'local question' },
       { kind: 'message', role: 'assistant', text: 'local final' }] })
     value(await f.worker.request('private.syncNow', await run(), caller))
     assert.deepEqual(f.outbound.map((item) => item.text), ['Reply start turn', 'manual', 'local question', 'local final'])
@@ -730,7 +742,7 @@ test('identity refusal retires help, manual, direct, sync and document delivery 
       } else if (operation === 'sync') {
         value(await f.worker.request('private.setSync', { ...await request(), on: true }, caller))
         value(await f.worker.request('private.syncNow', await request(), caller))
-        f.pages.get('Example 201')!.entries.push({ kind: 'message', role: 'user', text: 'Local question' },
+        f.pages.get('bot-sample-201')!.entries.push({ kind: 'message', role: 'user', text: 'Local question' },
           { kind: 'message', role: 'assistant', text: 'Local reply' })
         assert.equal((await f.worker.request('private.syncNow', await request(), caller)).ok, false)
       } else {
@@ -818,7 +830,7 @@ test('an internal random turn identifier cannot leave through a direct or mirror
     value(await f.worker.request('private.setSync', { ...await request(), on: true }, caller))
     value(await f.worker.request('private.setMirror', { ...await request(), on: true }, caller))
     value(await f.worker.request('private.syncNow', await request(), caller))
-    const page = f.pages.get('Example 201')!
+    const page = f.pages.get('bot-sample-201')!
     page.entries.push({ kind: 'message', role: 'user', text: 'Local question' },
       { kind: 'message', role: 'assistant', text: 'Identifier ' + f.turnNonces[0] })
     assert.equal((await f.worker.request('private.syncNow', await request(), caller)).ok, false)
@@ -876,13 +888,13 @@ test('tool entries count toward the same window and 99 entries prevent a handoff
     f.addTool()
     await f.push(201, [message(1, 1, 'Tool turn')])
     await f.waitFor(() => f.outbound.length === 1)
-    const page = f.pages.get('Example 201')!
+    const page = f.pages.get('bot-sample-201')!
     assert.equal(page.entries.length, 3)
     const localTool = { kind: 'tool', name: 'sample', state: 'completed' } as const
     page.entries.push(...Array.from({ length: 93 }, () => localTool))
     await f.push(201, [message(2, 2, 'Fits with a tool')])
     await f.waitFor(() => f.outbound.length === 2)
-    assert.equal(f.pages.get('Example 201')!.entries.length, 99)
+    assert.equal(f.pages.get('bot-sample-201')!.entries.length, 99)
     assert.equal((await f.state()).bindings[0].chatWindow, 'full')
     const reads = f.pageReads()
     await f.push(201, [message(3, 3, 'Cannot fit')])
@@ -906,7 +918,7 @@ test('manual and automatic sync bursts share one queued or in-flight read', asyn
     f.fireSync(0)
     await f.waitFor(() => f.pendingSync(15000) === 1)
     for (const origin of ['manual', 'manual with timer', 'timer']) {
-      const page = f.pages.get('Example 201')!
+      const page = f.pages.get('bot-sample-201')!
       page.entries.push({ kind: 'message', role: 'user', text: 'Local question' },
         { kind: 'message', role: 'assistant', text: 'Local answer ' + origin })
       const request = await run()
@@ -958,8 +970,8 @@ test('revoked or failed sync completes without reviving its lease or starving di
     const waiting = f.worker.request('private.syncNow', original, caller)
     await f.waitFor(() => f.pageReads() === reads + 1)
     try {
-      const previous = f.pages.get('Example 201')!
-      f.pages.set('Example 201', { ...previous, entries: [...previous.entries,
+      const previous = f.pages.get('bot-sample-201')!
+      f.pages.set('bot-sample-201', { ...previous, entries: [...previous.entries,
         { kind: 'message', role: 'user', text: 'Before new authority' },
         { kind: 'message', role: 'assistant', text: 'Must not be sent' }] })
       await toggle(false)
@@ -985,7 +997,7 @@ test('revoked or failed sync completes without reviving its lease or starving di
     await f.state()
     failure.reject(new BridgeError('busy'))
     for (const result of await Promise.all([failed, joined])) assert.deepEqual(result, { ok: false, code: 'busy' })
-    const page = f.pages.get('Example 201')!
+    const page = f.pages.get('bot-sample-201')!
     page.entries.push({ kind: 'message', role: 'user', text: 'Later local question' },
       { kind: 'message', role: 'assistant', text: 'Later local answer' })
     value(await f.worker.request('private.syncNow', await run(), caller))
@@ -1007,17 +1019,17 @@ test('late manual sync requests share one catch-up behind already queued direct 
     value(await f.worker.request('private.setSync', { ...await run(), on: true }, caller))
     f.fireSync(0)
     await f.waitFor(() => f.pendingSync(15000) === 1)
-    const prior = f.pages.get('Example 201')!
+    const prior = f.pages.get('bot-sample-201')!
     const append = (page: Page, text: string): Page => ({ state: 'done', entries: [...page.entries,
       { kind: 'message', role: 'user', text: 'Local question' }, { kind: 'message', role: 'assistant', text }] })
     const sampled = append(prior, 'First local answer')
-    f.pages.set('Example 201', sampled)
+    f.pages.set('bot-sample-201', sampled)
     const held = f.holdText()
     const calls = f.pageReads()
     try {
       f.fireSync(15000)
       await f.waitFor(held.started)
-      f.pages.set('Example 201', append(sampled, 'Later local answer'))
+      f.pages.set('bot-sample-201', append(sampled, 'Later local answer'))
       const request = await run()
       const late = [1, 2, 3].map(() => f.worker.request('private.syncNow', request, caller))
       assert.equal((await f.state()).bindings[0].pendingCount, 1)
@@ -1050,7 +1062,7 @@ test('sync flights remain separate across bindings and revocation only cancels i
       value(await f.worker.request('private.setSync', { ...await run(id), on: true }, caller))
       value(await f.worker.request('private.syncNow', await run(id), caller))
     }
-    const append = (bot: number, text: string) => f.pages.get('Example ' + bot)!.entries.push(
+    const append = (bot: number, text: string) => f.pages.get('bot-sample-' + bot)!.entries.push(
       { kind: 'message', role: 'user', text: 'Local question' }, { kind: 'message', role: 'assistant', text })
     append(201, 'First binding local answer')
     append(202, 'Second binding local answer')
@@ -1087,7 +1099,7 @@ test('cancelling a manual request leaves its peer authorized and a lone cancelle
     await f.waitFor(() => f.pendingSync(15000) === 1)
     const request = await run()
     const sync = () => f.worker.request('private.syncNow', request, caller)
-    const insert = (text: string) => f.pages.get('Example 201')!.entries.push(
+    const insert = (text: string) => f.pages.get('bot-sample-201')!.entries.push(
       { kind: 'message', role: 'user', text: 'Local question' }, { kind: 'message', role: 'assistant', text })
     insert('Peer answer')
     const reads = f.pageReads()

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { AGENTS, exact, fail, type Agent, type BindingSecret, type BotSelection, type Guard } from './types'
+import { AGENTS, exact, fail, isTargetCode, BridgeError, type Agent, type BindingSecret, type BotSelection, type Guard } from './types'
 import { ownerId, tokenBotId } from './telegram-input'
 
 export const INDEX_KEY = 'private.index.v1'
@@ -40,6 +40,16 @@ export function parseFolder(value: unknown): string {
 export function parseFolderKey(value: unknown): string {
   if (typeof value !== 'string' || !/^folder:[a-zA-Z0-9_.-]{1,128}(?![\s\S])/u.test(value)) fail('invalid_input')
   return value
+}
+
+export function canonicalBot(target: BotSelection): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(?![\s\S])/u.test(target.bot) &&
+    target.bot.toLowerCase() !== target.name.toLowerCase()
+}
+
+function conflicts(a: BotSelection, b: BotSelection): boolean {
+  return a.name.toLowerCase() === b.name.toLowerCase() || a.folderKey === b.folderKey ||
+    a.folder === b.folder || (canonicalBot(a) && canonicalBot(b) && a.bot === b.bot)
 }
 
 function phase(value: unknown): Phase {
@@ -158,13 +168,15 @@ export class BindingStore {
     guard()
     const binding = entries.find((entry) => entry.id === id)
     if (!binding) fail('storage_failed')
+    if (entries.some((entry) => entry !== binding && conflicts(entry.target, binding.target))) fail('rebind_required')
     return binding
   }
 
-  async checkOwner(owner: string, guard: Guard): Promise<void> {
+  async checkOwner(owner: string, guard: Guard, botId?: string, target?: BotSelection): Promise<void> {
     await this.writes
     guard()
-    if ((await this.readReady(guard)).some((binding) => binding.ownerId !== owner)) fail('denied')
+    if ((await this.readReady(guard)).some((binding) => binding.ownerId !== owner ||
+      binding.tgBotId === botId || (target && conflicts(binding.target, target)))) fail('denied')
     guard()
   }
 
@@ -213,35 +225,47 @@ export class BindingStore {
     return entries
   }
 
-  bind(target: BotSelection, owner: string, botId: string, token: string, guard: Guard): Promise<string> {
+  bind(target: BotSelection, owner: string, botId: string, token: string, guard: Guard,
+    verifyTarget: () => Promise<void>): Promise<string> {
     return this.write(async () => {
       await this.ensure()
       guard()
       if (this.slots.length >= MAX_SLOTS) fail('busy')
       for (const entry of await this.readReady(guard)) {
-        if (entry.ownerId !== owner || entry.tgBotId === botId || entry.target.name === target.name ||
-            entry.target.folderKey === target.folderKey) fail('denied')
+        if (entry.ownerId !== owner || entry.tgBotId === botId || conflicts(entry.target, target)) fail('denied')
       }
       const id = randomUUID()
       const key = SECRET_PREFIX + id
-      const data: BindingSecret = { schema: 1, id, ownerId: owner, tgBotId: botId, token, target }
+      if (!canonicalBot(target) || target.name.length > 64 || ['folder:.', 'folder:..'].includes(target.folderKey)) fail('invalid_input')
+      const data: BindingSecret = { schema: 1, id, ownerId: owner, tgBotId: botId, token,
+        target: { bot: target.bot, name: target.name, folder: target.folder, folderKey: target.folderKey, agent: target.agent } }
       const raw = JSON.stringify(data)
+      if (Buffer.byteLength(raw) > 2048) fail('invalid_input')
       parseSecret(raw, id)
+      await verifyTarget()
       guard()
       try {
         await this.setSlot(id, 'preparing')
+        guard()
+        await verifyTarget()
         guard()
         await this.secrets.set(key, raw)
         guard()
         const reread = await this.secrets.get(key)
         guard()
         if (reread !== raw) fail('storage_failed')
+        await verifyTarget()
+        guard()
         await this.setSlot(id, 'ready')
         guard()
-        return id
-      } catch {
-        await this.cleanup(id).catch(() => this.freeze())
+        await verifyTarget()
         guard()
+        return id
+      } catch (error) {
+        try { await this.cleanup(id) } catch { this.freeze(); fail('storage_failed') }
+        guard()
+        if (error instanceof BridgeError && (isTargetCode(error.code) || error.code === 'expired' ||
+          error.code === 'stopped' || error.code === 'busy' || error.code === 'review_required')) throw error
         return fail('storage_failed')
       }
     })

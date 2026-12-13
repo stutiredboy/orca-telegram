@@ -9,6 +9,14 @@ export type Code =
   | 'invalid_input' | 'denied' | 'stopped' | 'review_required' | 'storage_failed'
   | 'transport_failed' | 'unknown_delivery' | 'unproven' | 'busy' | 'expired'
   | 'proxy_conflict' | 'poll_conflict' | 'backlog_limit' | 'new_chat_required'
+  | 'bot_selection' | 'bot_folder' | 'bot_provider' | 'bot_unavailable' | 'rebind_required'
+
+export const TARGET_CODES = ['bot_selection', 'bot_folder', 'bot_provider', 'bot_unavailable', 'rebind_required'] as const
+export type TargetCode = (typeof TARGET_CODES)[number]
+
+export function isTargetCode(value: unknown): value is TargetCode {
+  return TARGET_CODES.some((code) => code === value)
+}
 
 export class BridgeError extends Error {
   constructor(readonly code: Code) {
@@ -35,6 +43,8 @@ export type BotSelection = {
   agent: Agent
 }
 
+export type VerifiedTarget = { target: BotSelection; dirStamp: string }
+
 export type BindingSecret = {
   schema: 1
   id: string
@@ -42,6 +52,14 @@ export type BindingSecret = {
   tgBotId: string
   target: BotSelection
   token: string
+}
+
+export type SetupSelection = {
+  selection: string
+  bot: string
+  folder: string
+  agent: Agent
+  controlsRevokedAt?: number
 }
 
 export type BindingCard = {
@@ -52,6 +70,7 @@ export type BindingCard = {
   ownerId: string
   tgBotId: string
   ticket: string
+  controlsRevokedAt?: number
 }
 
 export type Preview = { bot: string; ownerId: string; tgBotId: string; name: string; size: number; ticket: string; ttlMs: number }
@@ -59,6 +78,9 @@ export type Preview = { bot: string; ownerId: string; tgBotId: string; name: str
 export type BindingView = {
   id: string
   revision: string
+  reviewRevokedAt?: number
+  filesRevokedAt?: number
+  runStartedAt?: number
   state: RunState
   verified: boolean
   sync: boolean
@@ -72,6 +94,8 @@ export type BindingView = {
 
 export type Snapshot = {
   revision: string
+  sequence?: number
+  controlsRevokedAt?: number
   bindings: BindingView[]
   language: Language
   compatibility: 'unchecked' | 'ready' | 'review_required'

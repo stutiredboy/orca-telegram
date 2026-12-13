@@ -9,6 +9,7 @@ const en = {
   check: 'Check Orca compatibility', unchecked: 'Check this desktop instance before entering a token.',
   ready: 'Desktop instance verified', incompatible: 'Orca compatibility needs review',
   add: 'Add a binding', bot: 'Orca Bot name or ID', folder: 'Bot folder name', provider: 'Native chat provider',
+  selectProvider: 'Select current provider',
   choose: 'Check the Bot and folder', owner: 'Your Telegram User ID', token: 'Telegram Bot token',
   bind: 'Verify and save binding', bound: 'Binding saved and stopped.', review: 'Review binding',
   binding: 'Binding', tgBot: 'Telegram Bot ID', confirmOwner: 'Retype your Telegram User ID',
@@ -33,6 +34,7 @@ const zh: typeof en = {
   check: '检查 Orca 兼容性', unchecked: '先核对此桌面实例，再输入令牌。',
   ready: '已核实桌面实例', incompatible: 'Orca 兼容性需复核',
   add: '新增绑定', bot: 'Orca Bot 名称或 ID', folder: 'Bot 目录短名', provider: '原生聊天提供方',
+  selectProvider: '选择当前提供方',
   choose: '核对 Bot 和目录', owner: '本人 Telegram User ID', token: 'Telegram Bot 令牌',
   bind: '验证并保存绑定', bound: '绑定已保存，当前已停用。', review: '核对绑定',
   binding: '绑定', tgBot: 'Telegram Bot ID', confirmOwner: '再次输入本人 Telegram User ID',
@@ -61,6 +63,11 @@ const statuses: Record<Locale, Record<RunState, string>> = {
 
 const messages: Record<Locale, Record<Code, string>> = {
   en: {
+    bot_selection: 'Check the local Bot name or ID and make sure it identifies one Bot.',
+    bot_folder: 'Check this Bot’s folder name and local workspace ownership.',
+    bot_provider: 'Select the Bot’s current provider, Claude or Codex.',
+    bot_unavailable: 'Check that Bots are enabled, the Bot is active and its local details are available.',
+    rebind_required: 'Stop and remove this binding, then bind again to confirm the Bot and provider.',
     invalid_input: 'Check the value or content and try again.',
     denied: 'This action is unavailable for the current binding or view.',
     stopped: 'The action was cancelled or the binding is stopped.',
@@ -77,6 +84,11 @@ const messages: Record<Locale, Record<Code, string>> = {
     new_chat_required: 'The chat could not be verified. Review and restart the binding to open a new chat.'
   },
   zh: {
+    bot_selection: '请核对本机 Bot 名称或 ID，确保目标唯一。',
+    bot_folder: '请核对该 Bot 的实际目录短名和本机目录归属。',
+    bot_provider: '请选择该 Bot 当前使用的 Claude 或 Codex。',
+    bot_unavailable: '无法核实当前 Bot。请检查是否已启用、暂停或缺少本机信息。',
+    rebind_required: '原绑定的身份或提供方无法确认。请停用、移除后重新绑定。',
     invalid_input: '请检查输入或内容后重试。',
     denied: '当前绑定或界面无法执行此操作。',
     stopped: '操作已取消或绑定已停用。',

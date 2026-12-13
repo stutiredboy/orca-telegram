@@ -1,4 +1,4 @@
-import type { Agent, BindingCard, Language, Preview, Result, Snapshot } from './types'
+import type { Agent, BindingCard, Language, Preview, Result, SetupSelection, Snapshot } from './types'
 
 type Id = { id: string }
 type Run = Id & { revision: string }
@@ -10,10 +10,11 @@ declare module 'orca' {
   interface PluginRequests {
     'private.state': Reply<Snapshot>
     'private.preflight': Reply
-    'private.resolveBot': Request<{ bot: string; folder: string; agent: Agent }, { selection: string; bot: string; folder: string; agent: Agent }>
+    'private.resolveBot': Request<{ bot: string; folder: string; agent: Agent }, SetupSelection>
     'private.bind': Request<{ selection: string; ownerId: string; token: string }, Id>
     'private.review': Request<Id, BindingCard>
     'private.start': Request<Id & { ticket: string; ownerId: string }>
+    'private.discardSetup': Request<{ ticket: string }>
     'private.stop': Request<Id>
     'private.revoke': Request<Id>
     'private.stopAll': Reply

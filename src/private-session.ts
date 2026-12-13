@@ -23,6 +23,8 @@ export function parsePage(value: unknown, id: string, agent: string): Page {
   const page = record(value)
   if (!page || sessionId(page.orcaSessionId) !== id || page.kind !== 'chat' || page.source !== 'chat' ||
       page.agent !== agent || page.limited !== false || !Array.isArray(page.entries) || page.entries.length > CHAT_WINDOW_LIMIT ||
+      Object.hasOwn(page, 'error') || ['truncated', 'hasMore', 'nextCursor', 'nextPage', 'incomplete', 'partial', 'missingPages']
+        .some((key) => Object.hasOwn(page, key) && page[key] !== false) ||
       (page.state !== undefined && page.state !== 'working' && page.state !== 'done')) fail('unproven')
   const entries = page.entries.map((value: unknown): Entry => {
     const item = record(value)
@@ -73,7 +75,8 @@ export function acceptedReceipt(value: unknown, id: string): { requestId: string
   if (result?.status !== 'accepted' || receipt?.v !== 1 || receipt.kind !== 'chat' ||
       receipt.delivery !== 'admitted_submitted' || sessionId(receipt.orcaSessionId) !== id ||
       !chat || sessionId(chat.sessionId) !== id || typeof chat.epoch !== 'string' ||
-      !chat.epoch || chat.epoch.length > 128 || typeof receipt.requestId !== 'string' ||
+      !chat.epoch || chat.epoch.length > 128 || /[\s\p{C}]/u.test(chat.epoch) ||
+      chat.epoch.startsWith('orca_session_id:') || typeof receipt.requestId !== 'string' ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}(?![\s\S])/u.test(receipt.requestId)) fail('unproven')
   return { requestId: receipt.requestId, epoch: chat.epoch }
 }

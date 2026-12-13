@@ -1,12 +1,13 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Outbox } from './file-outbox'
-import { BindingStore, randomTicket } from './private-state'
+import { BindingStore, parseAgent, parseBot, parseFolder, randomTicket, slotId } from './private-state'
 import { CHAT_WINDOW_LIMIT, CHAT_WINDOW_WARNING, fingerprints, hasPrefix, MIN_TURN_ENTRIES, type Page } from './private-session'
 import { syncDiff } from './sync-watcher'
 import { acceptUpdate, outText, ownerId, tokenBotId, updateId, type AcceptedUpdate } from './telegram-input'
 import { delay, type TelegramApi, type UpdatePage } from './telegram-api'
-import { BridgeError, DEFAULT_LANGUAGE, codeOf, fail, languageOf, record, type Agent, type BindingCard, type BindingSecret,
-  type BotSelection, type Code, type Guard, type Language, type Preview, type RunState, type Snapshot } from './types'
+import { BridgeError, DEFAULT_LANGUAGE, codeOf, exact, fail, isTargetCode, languageOf, record, type Agent, type BindingCard,
+  type BindingSecret, type Code, type Guard, type Language, type Preview, type RunState, type SetupSelection, type Snapshot,
+  type VerifiedTarget } from './types'
 import type { OrcaAdapter, Session } from './orca-cli'
 import type { DesktopAuthority } from './cli-transport'
 
@@ -22,15 +23,21 @@ type SyncPass = {
   automatic: boolean; sampled: boolean; catchUp: boolean
 }
 type Run = {
-  binding: BindingSecret; gen: Generation; cancel: AbortController; state: RunState; revision: string
-  sync: boolean; mirror: boolean; upload: boolean; syncCancel: AbortController; fileCancel: AbortController
+  binding: BindingSecret; proof: VerifiedTarget; gen: Generation; cancel: AbortController; state: RunState; revision: string
+  startedAt: number
+  sync: boolean; mirror: boolean; upload: boolean; syncCancel: AbortController; fileCancel: AbortController; filesRevokedAt: number
   outbox: Outbox; fileTickets: Map<string, string>; session?: Session; baseline: string[] | null
   chatWindow: Snapshot['bindings'][number]['chatWindow']
   offset?: number; messageHigh: number; timeHigh: number; floor: number; lastPoll: Clock; nonces: Set<string>
   queue: Job[]; working: boolean; polling?: Promise<void>
   cancelSyncTimer?: () => void; syncPass?: SyncPass; lastCode: Code | null
 }
-type Ticket<T> = { panel: string; gen: Generation; expires: number; value: T }
+type Review = { binding: BindingSecret; proof: VerifiedTarget }
+type Ticket = {
+  id: string; kind: 'selection' | 'review'; panel: string; gen: Generation; started: Clock
+  value?: VerifiedTarget | Review; consumed: boolean; slot?: string
+  cancel: AbortController; timer: ReturnType<typeof setTimeout>
+}
 
 export type BridgeDeps = {
   telegram: TelegramApi
@@ -51,14 +58,16 @@ export class BridgeEngine {
   private readonly store: BindingStore
   private readonly runs = new Map<string, Run>()
   private readonly failures = new Map<string, Code>()
-  private readonly selection = new Map<string, Ticket<BotSelection>>()
-  private readonly reviews = new Map<string, Ticket<BindingSecret>>()
+  private readonly reviewRevocations = new Map<string, number>()
+  private readonly tickets = new Map<string, Ticket>()
   private control = new AbortController()
   private gen: Generation | undefined
   private checking: Promise<void> | undefined
   private language: Language = DEFAULT_LANGUAGE
   private compatibility: Snapshot['compatibility'] = 'unchecked'
   private revision = randomTicket()
+  private sequence = 0
+  private controlsRevokedAt = 0
   private lastCode: Code | null = null
   private dead = false
   private readonly wall: () => number
@@ -103,13 +112,16 @@ export class BridgeEngine {
 
   state(): Snapshot {
     return {
-      revision: this.revision, language: this.language, compatibility: this.compatibility, lastCode: this.lastCode,
+      revision: this.revision, sequence: this.sequence, controlsRevokedAt: this.controlsRevokedAt, language: this.language,
+      compatibility: this.compatibility, lastCode: this.lastCode,
       bindings: this.store.slots.map((slot) => {
         const run = this.runs.get(slot.id)
         return {
           id: slot.id, state: run?.state ?? (slot.phase === 'ready' && !this.failures.has(slot.id) &&
             this.lastCode !== 'storage_failed' ? 'stopped' : 'blocked'),
           revision: run?.revision ?? '', verified: run?.state === 'verified',
+          reviewRevokedAt: this.reviewRevocations.get(slot.id) ?? 0, filesRevokedAt: run?.filesRevokedAt ?? 0,
+          runStartedAt: run?.startedAt ?? 0,
           sync: run?.sync ?? false, mirror: run?.mirror ?? false, upload: run?.upload ?? false,
           hasSession: run?.session !== undefined, pendingCount: (run?.queue.length ?? 0) + (run?.working ? 1 : 0),
           chatWindow: run?.chatWindow ?? 'normal',
@@ -120,6 +132,7 @@ export class BridgeEngine {
   }
 
   async preflight(caller: Caller): Promise<void> {
+    this.dropTickets((ticket) => ticket.panel === caller.panel)
     if (this.gen) {
       const op = this.operation(caller, this.gen)
       await this.verify(this.gen, op)
@@ -149,58 +162,114 @@ export class BridgeEngine {
     }
   }
 
-  async resolveBot(bot: string, folder: string, agent: Agent, caller: Caller): Promise<{ selection: string; bot: string; folder: string; agent: Agent }> {
+  async resolveBot(input: unknown, caller: Caller): Promise<SetupSelection> {
     const gen = this.current()
-    const op = this.operation(caller, gen)
-    const target = await this.deps.orca.resolve(bot, folder, agent, gen.authority, op.signal, op.guard)
-    op.guard()
-    const selection = this.issue(this.selection, target, gen, caller.panel)
-    return { selection, bot: target.name, folder: target.folder, agent: target.agent }
+    const ticket = this.beginTicket('selection', gen, caller.panel)
+    const op = this.ticketOperation(ticket, caller)
+    try {
+      const raw = exact(input, ['bot', 'folder', 'agent'])
+      let bot: string, folder: string, agent: Agent
+      try { bot = parseBot(raw.bot) } catch { return fail('bot_selection') }
+      try { folder = parseFolder(raw.folder) } catch { return fail('bot_folder') }
+      try { agent = parseAgent(raw.agent) } catch { return fail('bot_provider') }
+      const proof = await this.deps.orca.resolve(bot, folder, agent, gen.authority, op.signal, op.guard)
+      op.guard()
+      ticket.value = proof
+      return { selection: ticket.id, bot: proof.target.name, folder: proof.target.folder, agent: proof.target.agent,
+        controlsRevokedAt: this.controlsRevokedAt }
+    } catch (error) {
+      if (this.gen === gen && !op.signal.aborted && codeOf(error, 'invalid_input') === 'review_required') this.invalidate()
+      this.dropTicket(ticket)
+      throw error
+    }
   }
 
-  async bind(selection: string, owner: string, token: string, caller: Caller): Promise<{ id: string }> {
+  async bind(selection: string, input: unknown, caller: Caller): Promise<{ id: string }> {
     const gen = this.current()
-    const op = this.operation(caller, gen)
-    const target = this.consume(this.selection, selection, gen, caller.panel)
-    const botId = tokenBotId(token)
-    if (!ownerId(owner) || !botId || botId === owner) fail('invalid_input')
-    await this.verify(gen, op)
-    await this.store.checkOwner(owner, op.guard)
-    if (await this.deps.telegram.getMe(token, op) !== botId) fail('review_required')
-    op.guard()
-    await this.deps.telegram.assertNoWebhook(token, op)
-    await this.verify(gen, op)
-    const id = await this.store.bind(target, owner, botId, token, op.guard)
-    op.guard()
-    this.changed()
-    return { id }
+    const { ticket, value: proof } = this.consume('selection', selection, gen, caller.panel)
+    const op = this.ticketOperation(ticket, caller)
+    try {
+      const raw = exact(input, ['selection', 'ownerId', 'token'])
+      const owner = ownerId(raw.ownerId)
+      const token = raw.token
+      const botId = tokenBotId(token)
+      if (!owner || typeof token !== 'string' || !botId || botId === owner) fail('invalid_input')
+      const verifyTarget = async () => {
+        await this.verify(gen, op)
+        await this.deps.orca.verifyTarget(proof.target, proof.dirStamp, gen.authority, op.signal, op.guard)
+        op.guard()
+      }
+      const before = async () => {
+        await verifyTarget()
+        const lease = this.store.lease()
+        await this.store.checkOwner(owner, op.guard, botId, proof.target)
+        op.guard()
+        lease()
+        return () => { op.guard(); lease() }
+      }
+      op.guard()
+      const authority = { ...op, before }
+      if (await this.deps.telegram.getMe(token, authority) !== botId) fail('review_required')
+      op.guard()
+      await this.deps.telegram.assertNoWebhook(token, authority)
+      op.guard()
+      const id = await this.store.bind(proof.target, owner, botId, token, op.guard, verifyTarget)
+      op.guard()
+      this.changed()
+      return { id }
+    } finally {
+      this.dropTicket(ticket)
+    }
   }
 
-  async review(id: string, caller: Caller): Promise<BindingCard> {
-    if (this.failures.get(id) === 'storage_failed') fail('storage_failed')
+  async review(input: unknown, caller: Caller): Promise<BindingCard> {
     const gen = this.current()
-    const op = this.operation(caller, gen)
-    await this.verify(gen, op)
-    const binding = await this.store.read(id, op.guard)
-    op.guard()
-    await this.verifyTarget(binding, gen, op)
-    const current = await this.store.read(id, op.guard)
-    if (JSON.stringify(binding) !== JSON.stringify(current)) fail('review_required')
-    op.guard()
-    const ticket = this.issue(this.reviews, binding, gen, caller.panel)
-    const { target, ownerId, tgBotId } = binding
-    return { id, bot: target.name, folder: target.folder, agent: target.agent, ownerId, tgBotId, ticket }
+    const ticket = this.beginTicket('review', gen, caller.panel)
+    const op = this.ticketOperation(ticket, caller)
+    try {
+      const id = slotId(exact(input, ['id']).id)
+      ticket.slot = id
+      if (this.failures.get(id) === 'storage_failed') fail('storage_failed')
+      await this.verify(gen, op)
+      const binding = await this.store.read(id, op.guard)
+      op.guard()
+      const proof = await this.deps.orca.verifyTarget(binding.target, undefined, gen.authority, op.signal, op.guard)
+      const current = await this.store.read(id, op.guard)
+      if (JSON.stringify(binding) !== JSON.stringify(current)) fail('review_required')
+      op.guard()
+      ticket.value = { binding, proof }
+      const { target, ownerId, tgBotId } = binding
+      return { id, bot: target.name, folder: target.folder, agent: target.agent, ownerId, tgBotId, ticket: ticket.id,
+        controlsRevokedAt: Math.max(this.controlsRevokedAt, this.reviewRevocations.get(id) ?? 0) }
+    } catch (error) {
+      if (this.gen === gen && !op.signal.aborted && codeOf(error, 'invalid_input') === 'review_required') this.invalidate()
+      this.dropTicket(ticket)
+      throw error
+    }
   }
 
-  async start(id: string, ticket: string, owner: string, caller: Caller): Promise<void> {
+  async start(key: string, input: unknown, caller: Caller): Promise<void> {
     const gen = this.current()
-    const op = this.operation(caller, gen)
-    const expected = this.consume(this.reviews, ticket, gen, caller.panel)
-    if (expected.id !== id || expected.ownerId !== owner || this.runs.has(id)) fail('denied')
-    await this.verify(gen, op)
-    const current = await this.store.read(id, op.guard)
-    if (JSON.stringify(expected) !== JSON.stringify(current)) fail('review_required')
-    await this.admit(current, gen, op)
+    const { ticket, value: expected } = this.consume('review', key, gen, caller.panel)
+    const op = this.ticketOperation(ticket, caller)
+    try {
+      const raw = exact(input, ['id', 'ticket', 'ownerId'])
+      const id = slotId(raw.id)
+      const owner = ownerId(raw.ownerId)
+      if (!owner) fail('invalid_input')
+      if (expected.binding.id !== id || expected.binding.ownerId !== owner || this.runs.has(id)) fail('denied')
+      await this.verify(gen, op)
+      const current = await this.store.read(id, op.guard)
+      if (JSON.stringify(expected.binding) !== JSON.stringify(current)) fail('review_required')
+      await this.admit(current, expected.proof, gen, op)
+    } finally {
+      this.dropTicket(ticket)
+    }
+  }
+
+  discardSetup(key: string, caller: Caller): void {
+    const ticket = this.tickets.get(key)
+    if (ticket?.panel === caller.panel) this.dropTicket(ticket)
   }
 
   stop(id: string): void {
@@ -225,6 +294,7 @@ export class BridgeEngine {
     try {
       await this.store.revoke(id)
       this.failures.delete(id)
+      this.reviewRevocations.delete(id)
     } finally {
       this.changed()
     }
@@ -237,7 +307,7 @@ export class BridgeEngine {
     await this.verify(prior.gen, op)
     const binding = await this.store.read(id, op.guard)
     if (JSON.stringify(binding) !== JSON.stringify(prior.binding)) fail('review_required')
-    await this.admit(binding, prior.gen, op)
+    await this.admit(binding, prior.proof, prior.gen, op)
   }
 
   async setFlag(id: string, revision: string, flag: Flag, on: boolean, caller: Caller): Promise<void> {
@@ -251,6 +321,7 @@ export class BridgeEngine {
     }
     if (flag === 'upload') {
       run.upload = on
+      run.filesRevokedAt = this.nextSequence()
       run.fileCancel.abort()
       run.fileCancel = new AbortController()
       run.outbox.close()
@@ -314,6 +385,7 @@ export class BridgeEngine {
       await this.deliver(run, () => this.deps.telegram.sendDocument(run.binding, bytes, {
         ...op, before: async () => {
           await this.verify(run.gen, op)
+          await this.verifyRunTarget(run, op)
           const file = await check()
           const credentials = await this.checkCredentials(run, op)
           return () => {
@@ -397,17 +469,35 @@ export class BridgeEngine {
     }
   }
 
-  private async verifyTarget(binding: BindingSecret, gen: Generation, op: Operation): Promise<void> {
-    const { target } = binding
-    const checked = await this.deps.orca.resolve(target.bot, target.folder, target.agent, gen.authority, op.signal, op.guard)
-    op.guard()
-    if (checked.bot !== target.bot || checked.name !== target.name || checked.folder !== target.folder ||
-        checked.folderKey !== target.folderKey || checked.agent !== target.agent) fail('review_required')
+  private async verifyRunTarget(run: Run, op: Operation, session?: Session): Promise<void> {
+    const { gen, proof } = run
+    try {
+      if (session) {
+        if (run.session !== session) fail('unproven')
+        await this.deps.orca.verifySession(proof, session, gen.authority, op.signal, op.guard)
+      } else {
+        await this.deps.orca.verifyTarget(proof.target, proof.dirStamp, gen.authority, op.signal, op.guard)
+      }
+      op.guard()
+      if (session && run.session !== session) fail('unproven')
+    } catch (error) {
+      const code = codeOf(error, 'review_required')
+      if (!op.signal.aborted && this.gen === gen && code === 'review_required') this.invalidate()
+      if (!op.signal.aborted && (isTargetCode(code) || (session && code === 'unproven')))
+        this.block(run, isTargetCode(code) ? code : 'new_chat_required')
+      throw error
+    }
   }
 
-  private async authorize(run: Run, op: Operation): Promise<Guard> {
+  private async authorize(run: Run, op: Operation, session?: Session): Promise<Guard> {
     await this.verify(run.gen, op)
-    return this.checkCredentials(run, op)
+    const epoch = session?.epoch
+    await this.verifyRunTarget(run, op, session)
+    const credentials = await this.checkCredentials(run, op)
+    return () => {
+      credentials()
+      if (session && (run.session !== session || epoch !== session.epoch)) fail('unproven')
+    }
   }
 
   private async checkCredentials(run: Run, op: Operation): Promise<Guard> {
@@ -417,7 +507,10 @@ export class BridgeEngine {
     try {
       binding = await this.store.read(run.binding.id, op.guard)
     } catch (error) {
-      if (!op.signal.aborted) this.block(run, 'storage_failed')
+      if (!op.signal.aborted) {
+        const code = codeOf(error, 'storage_failed')
+        this.block(run, isTargetCode(code) ? code : 'storage_failed')
+      }
       throw error
     }
     op.guard()
@@ -432,8 +525,8 @@ export class BridgeEngine {
     }
   }
 
-  private delivery(run: Run, op: Operation): Operation & { before: () => Promise<Guard> } {
-    return { ...op, before: () => this.authorize(run, op) }
+  private delivery(run: Run, op: Operation, session?: Session): Operation & { before: () => Promise<Guard> } {
+    return { ...op, before: () => this.authorize(run, op, session) }
   }
 
   private async deliver<T>(run: Run, action: () => Promise<T>): Promise<T> {
@@ -446,45 +539,79 @@ export class BridgeEngine {
     }
   }
 
-  private async forwardText(run: Run, text: string, replyTo: number | undefined, op: Operation): Promise<void> {
+  private async forwardText(run: Run, text: string, replyTo: number | undefined, op: Operation, session?: Session): Promise<void> {
     outText(text, run.binding.token, run.nonces)
-    await this.deliver(run, () => this.deps.telegram.sendText(run.binding, text, replyTo, this.delivery(run, op)))
+    await this.deliver(run, () => this.deps.telegram.sendText(run.binding, text, replyTo, this.delivery(run, op, session)))
   }
 
-  private issue<T>(map: Map<string, Ticket<T>>, value: T, gen: Generation, panel: string): string {
-    for (const [key, ticket] of map) {
-      if (ticket.expires <= this.now() || ticket.panel === panel) map.delete(key)
-    }
-    if (map.size >= 32) fail('busy')
+  private beginTicket(kind: Ticket['kind'], gen: Generation, panel: string): Ticket {
+    this.dropTickets((ticket) => ticket.panel === panel && ticket.kind === kind || this.ticketExpired(ticket))
+    if (this.tickets.size >= 32) fail('busy')
+    const started = this.clock()
+    if (!Number.isFinite(started.monotonic) || !Number.isFinite(started.wall)) fail('expired')
     const id = randomTicket()
-    map.set(id, { value, panel, gen, expires: this.now() + TICKET_MS })
-    return id
+    const ticket: Ticket = { id, kind, panel, gen, started, consumed: false, cancel: new AbortController(),
+      timer: setTimeout(() => this.dropTicket(ticket), TICKET_MS) }
+    this.tickets.set(id, ticket)
+    return ticket
   }
 
-  private consume<T>(map: Map<string, Ticket<T>>, id: string, gen: Generation, panel: string): T {
-    const ticket = map.get(id)
-    if (!ticket || ticket.panel !== panel || ticket.gen !== gen) fail('expired')
-    map.delete(id)
-    if (ticket.expires <= this.now()) fail('expired')
-    return ticket.value
+  private consume(kind: 'selection', id: string, gen: Generation, panel: string): { ticket: Ticket; value: VerifiedTarget }
+  private consume(kind: 'review', id: string, gen: Generation, panel: string): { ticket: Ticket; value: Review }
+  private consume(kind: Ticket['kind'], id: string, gen: Generation, panel: string) {
+    const ticket = this.tickets.get(id)
+    if (!ticket || ticket.kind !== kind || ticket.panel !== panel || ticket.gen !== gen || ticket.consumed ||
+        !ticket.value) fail('expired')
+    const value = ticket.value
+    ticket.consumed = true
+    ticket.value = undefined
+    if (this.ticketExpired(ticket)) { this.dropTicket(ticket); fail('expired') }
+    return { ticket, value }
+  }
+
+  private ticketExpired(ticket: Ticket): boolean {
+    try { return this.elapsed(ticket.started, this.clock()) >= TICKET_MS } catch { return true }
+  }
+
+  private ticketOperation(ticket: Ticket, caller: Caller): Operation {
+    const original = this.operation(caller, ticket.gen)
+    return { signal: AbortSignal.any([original.signal, ticket.cancel.signal]), guard: () => {
+      original.guard()
+      if (this.ticketExpired(ticket)) fail('expired')
+      if (ticket.cancel.signal.aborted || this.tickets.get(ticket.id) !== ticket) fail('stopped')
+    } }
+  }
+
+  private dropTicket(ticket: Ticket): void {
+    if (this.tickets.get(ticket.id) !== ticket) return
+    this.tickets.delete(ticket.id)
+    ticket.value = undefined
+    clearTimeout(ticket.timer)
+    ticket.cancel.abort()
+  }
+
+  private dropTickets(matches: (ticket: Ticket) => boolean): void {
+    for (const ticket of this.tickets.values()) if (matches(ticket)) this.dropTicket(ticket)
   }
 
   private cancelControls(): void {
+    // Carry the revocation through later ordinary snapshots, even if its own post is skipped.
+    this.controlsRevokedAt = this.nextSequence()
     const previous = this.control
     this.control = new AbortController()
-    this.selection.clear()
-    this.reviews.clear()
+    this.dropTickets(() => true)
     this.checking = undefined
     previous.abort()
   }
 
-  private async admit(binding: BindingSecret, gen: Generation, control: Operation): Promise<void> {
+  private async admit(binding: BindingSecret, proof: VerifiedTarget, gen: Generation, control: Operation): Promise<void> {
     control.guard()
     if (this.runs.has(binding.id)) fail('busy')
+    const startedAt = this.nextSequence()
     const run: Run = {
-      binding, gen, state: 'verifying', revision: randomTicket(),
+      binding, proof, gen, state: 'verifying', revision: randomTicket(), startedAt,
       cancel: new AbortController(), syncCancel: new AbortController(), fileCancel: new AbortController(),
-      sync: false, mirror: false, upload: false, baseline: null,
+      sync: false, mirror: false, upload: false, baseline: null, filesRevokedAt: startedAt,
       outbox: new Outbox(gen.authority.home, gen.authority.uid, this.now), fileTickets: new Map(),
       floor: 0, timeHigh: 0, messageHigh: 0, lastPoll: this.clock(), nonces: new Set(),
       working: false, queue: [], chatWindow: 'normal', lastCode: null
@@ -498,15 +625,13 @@ export class BridgeEngine {
       control.guard()
     } }
     try {
-      await this.verifyTarget(binding, gen, op)
-      await this.verify(gen, op)
       const authority = this.delivery(run, op)
       if (await this.deliver(run, () => this.deps.telegram.getMe(binding.token, authority)) !== binding.tgBotId) {
         fail('review_required')
       }
       op.guard()
       await this.deliver(run, () => this.deps.telegram.assertNoWebhook(binding.token, authority))
-      const current = await this.checkCredentials(run, op)
+      const current = await this.authorize(run, op)
       current()
       op.guard()
       run.state = 'draining'
@@ -534,7 +659,7 @@ export class BridgeEngine {
         break
       }
       const ids = this.batch(page, run.offset)
-      const current = await this.checkCredentials(run, op)
+      const current = await this.authorize(run, op)
       current()
       this.checkClock(run, page.date, checkBudget)
       for (const id of ids.keys()) run.offset = Math.max(run.offset ?? 0, id + 1)
@@ -543,7 +668,7 @@ export class BridgeEngine {
     run.floor = seed.date
     await this.wait(1000, op.signal)
     op.guard()
-    const current = await this.checkCredentials(run, op)
+    const current = await this.authorize(run, op)
     current()
     this.checkPollGap(run, checkBudget)
     run.state = 'listening'
@@ -564,7 +689,7 @@ export class BridgeEngine {
         const ids = this.batch(page, run.offset)
         errors = 0
         if (ids.size) {
-          const current = await this.checkCredentials(run, op)
+          const current = await this.authorize(run, op)
           current()
           this.checkClock(run, page.date)
         }
@@ -589,7 +714,8 @@ export class BridgeEngine {
       } catch (error) {
         op.guard()
         const code = codeOf(error, 'transport_failed')
-        if (code === 'poll_conflict' || code === 'review_required' || code === 'proxy_conflict' || ++errors >= 5) throw error
+        if (isTargetCode(code) || code === 'poll_conflict' || code === 'review_required' ||
+            code === 'proxy_conflict' || ++errors >= 5) throw error
         await this.wait(Math.min(30000, 1000 * 2 ** (errors - 1)), op.signal)
       }
     }
@@ -696,51 +822,54 @@ export class BridgeEngine {
       return
     }
     let reply: string | null
+    let completedSession: Session | undefined
     try {
-      const authorized = await this.authorize(run, op)
-      authorized()
+      await this.verify(run.gen, op)
       const { orca } = this.deps
-      const { binding, gen } = run
+      const { proof, gen } = run
       if (!run.session) {
-        const created = await orca.createEmpty(binding.target, gen.authority, op.signal, op.guard)
-        op.guard()
+        const created = await orca.createEmpty(proof, gen.authority, op.signal, op.guard, () => this.checkCredentials(run, op))
+        try { op.guard() } catch (error) { this.deps.retired.add(created.id); throw error }
         run.session = created
       }
       const session = run.session
-      const before = await orca.page(binding.target, session, gen.authority, op.signal, op.guard)
+      const first = session.epoch === undefined
+      const before = await orca.page(proof, session, gen.authority, op.signal, op.guard)
       op.guard()
-      if (before.state === 'working' || (before.entries.length && before.state !== 'done') ||
+      if (before.state === 'working' || (before.entries.length && (first || before.state !== 'done')) ||
           !hasPrefix(session.last, fingerprints(before))) fail('unproven')
       this.observeChatWindow(run, before)
       if (run.chatWindow === 'full') return
       const mirror = run.sync ? this.runOperation(run, run.syncCancel) : undefined
       const syncLease = run.syncCancel
-      if (mirror && before.state === 'done') {
+      if (!first && mirror && before.state === 'done') {
         await this.processSyncPage(run, before, mirror).catch(() => {})
       }
       op.guard()
-      const sendAllowed = await this.authorize(run, op)
-      sendAllowed()
-      const result = await orca.send(binding.target, session, before, update.text, gen.authority, op.signal, op.guard,
+      const result = await orca.send(proof, session, before, update.text, gen.authority, op.signal, op.guard,
         async (nonce) => {
           const credentials = await this.checkCredentials(run, op)
+          const epoch = session.epoch
           return () => {
             credentials()
+            if (run.session !== session || session.epoch !== epoch) fail('unproven')
             run.nonces.add(nonce)
           }
-        })
+        }, Boolean(mirror))
       op.guard()
       session.last = fingerprints(result.final)
       this.observeChatWindow(run, result.final)
       if (run.sync && run.syncCancel === syncLease) run.baseline = session.last
       reply = result.reply
+      completedSession = session
     } catch (error) {
-      this.block(run, 'new_chat_required')
+      const code = codeOf(error, 'unproven')
+      this.block(run, isTargetCode(code) || code === 'review_required' ? code : 'new_chat_required')
       throw error
     }
     this.schedule(run)
     this.changed()
-    if (reply !== null) await this.forwardText(run, reply, update.messageId, op)
+    if (reply !== null) await this.forwardText(run, reply, update.messageId, op, completedSession)
   }
 
   private observeChatWindow(run: Run, page: Page): void {
@@ -754,15 +883,17 @@ export class BridgeEngine {
   private async sync(run: Run, session: Session, op: Operation, sampled: () => void): Promise<void> {
     op.guard()
     if (!run.sync || run.session !== session) fail('denied')
-    const authorized = await this.authorize(run, op)
-    authorized()
+    await this.verify(run.gen, op)
     let page: Awaited<ReturnType<OrcaAdapter['page']>>
     try {
-      page = await this.deps.orca.page(run.binding.target, session, run.gen.authority, op.signal, op.guard)
+      page = await this.deps.orca.page(run.proof, session, run.gen.authority, op.signal, op.guard)
     } catch (error) {
-      if (!op.signal.aborted && codeOf(error, 'unproven') !== 'busy') this.block(run, 'new_chat_required')
+      const code = codeOf(error, 'unproven')
+      if (!op.signal.aborted && code !== 'busy') this.block(run, isTargetCode(code) ? code : 'new_chat_required')
       throw error
     }
+    const credentials = await this.checkCredentials(run, op)
+    credentials()
     op.guard()
     sampled()
     if (page.state === 'done') await this.processSyncPage(run, page, op)
@@ -770,7 +901,8 @@ export class BridgeEngine {
 
   private async processSyncPage(run: Run, page: Awaited<ReturnType<OrcaAdapter['page']>>, op: Operation): Promise<void> {
     op.guard()
-    if (!run.session || !hasPrefix(run.session.last, fingerprints(page))) {
+    if (!run.session || run.session.epoch === undefined && page.entries.length > 0 ||
+        !hasPrefix(run.session.last, fingerprints(page))) {
       this.block(run, 'new_chat_required')
       fail('unproven')
     }
@@ -779,7 +911,7 @@ export class BridgeEngine {
     run.baseline = diff.next
     const text = diff.messages.map((item) => outText(item, run.binding.token, run.nonces))
     for (const item of text) {
-      await this.forwardText(run, item, undefined, op)
+      await this.forwardText(run, item, undefined, op, run.session)
       op.guard()
     }
   }
@@ -895,11 +1027,23 @@ export class BridgeEngine {
     if (this.runs.get(run.binding.id) !== run) return
     this.retire(run)
     this.failures.set(run.binding.id, error)
+    this.reviewRevocations.set(run.binding.id, this.nextSequence())
+    this.dropTickets((ticket) => ticket.slot === run.binding.id)
     this.changed()
+  }
+
+  private nextSequence(): number {
+    return Math.min(this.sequence + 1, Number.MAX_SAFE_INTEGER)
   }
 
   private changed(): void {
     if (this.dead) return
+    if (!Number.isSafeInteger(this.sequence + 1)) {
+      this.dead = true
+      this.invalidate()
+      return
+    }
+    this.sequence++
     this.revision = randomTicket()
     try {
       this.host.panels.post('private.changed', this.state())

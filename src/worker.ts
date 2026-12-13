@@ -3,10 +3,10 @@ import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'or
 import { BridgeEngine, type BridgeDeps } from './bridge-engine'
 import { VerifiedCli } from './cli-transport'
 import { LocalOrca } from './orca-cli'
-import { parseAgent, parseBot, parseFolder, slotId } from './private-state'
+import { slotId } from './private-state'
 import { HttpTelegramClient } from './telegram-api'
-import { ownerId, textInput, tokenBotId } from './telegram-input'
-import { codeOf, exact, fail, type Language } from './types'
+import { textInput } from './telegram-input'
+import { codeOf, exact, fail, record, type Language } from './types'
 import './protocol'
 
 const PANEL = 'telegram-private'
@@ -25,10 +25,6 @@ function noInput(input: unknown): void {
 function ticket(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-f0-9]{32}(?![\s\S])/u.test(value)) fail('invalid_input')
   return value
-}
-
-function readOwner(value: unknown): string {
-  return ownerId(value) ?? fail('invalid_input')
 }
 
 function str(value: unknown, max: number): string {
@@ -82,21 +78,11 @@ export function createWorker(dependencies?: BridgeDeps) {
       noInput(input)
       return active.preflight(caller)
     })
-    register('private.resolveBot', (input, caller) => {
-      const value = exact(input, ['bot', 'folder', 'agent'])
-      return active.resolveBot(parseBot(value.bot), parseFolder(value.folder), parseAgent(value.agent), caller)
-    })
-    register('private.bind', (input, caller) => {
-      const value = exact(input, ['selection', 'ownerId', 'token'])
-      const token = str(value.token, 145)
-      if (!tokenBotId(token)) fail('invalid_input')
-      return active.bind(ticket(value.selection), readOwner(value.ownerId), token, caller)
-    })
-    register('private.review', (input, caller) => active.review(slotId(exact(input, ['id']).id), caller))
-    register('private.start', (input, caller) => {
-      const value = exact(input, ['id', 'ticket', 'ownerId'])
-      return active.start(slotId(value.id), ticket(value.ticket), readOwner(value.ownerId), caller)
-    })
+    register('private.resolveBot', (input, caller) => active.resolveBot(input, caller))
+    register('private.bind', (input, caller) => active.bind(ticket(record(input)?.selection), input, caller))
+    register('private.review', (input, caller) => active.review(input, caller))
+    register('private.start', (input, caller) => active.start(ticket(record(input)?.ticket), input, caller))
+    register('private.discardSetup', (input, caller) => active.discardSetup(ticket(exact(input, ['ticket']).ticket), caller), true)
     register('private.stop', (input) => active.stop(slotId(exact(input, ['id']).id)), true)
     register('private.revoke', async (input) => {
       const id = slotId(exact(input, ['id']).id)
